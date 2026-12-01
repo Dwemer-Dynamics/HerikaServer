@@ -578,7 +578,7 @@ $ITT["google_openai"]["AI_VISION_PROMPT"]="Let's roleplay in the world of Skyrim
 $ITT["google_openai"]["AI_PROMPT"]='#HERIKA_NPC1# describes what they are seeing'; //Prompt sent to the LLM.
 //OpenRouter
 $ITT["openrouter"]["url"]='https://openrouter.ai/api/v1/chat/completions'; //OpenRouter API endpoint.
-$ITT["openrouter"]["model"]='google/gemini-2.5-flash'; //LLM model.
+$ITT["openrouter"]["model"]='google/gemini-3.5-flash-lite'; //LLM model.
 $ITT["openrouter"]["max_tokens"]=1024; //Maximum tokens to generate.
 $ITT["openrouter"]["detail"]='low'; //(Low|high) fidelity image understanding.
 $ITT["openrouter"]["API_KEY"]=''; //OpenRouter API key.
