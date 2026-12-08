@@ -406,9 +406,10 @@ function dps_save($conn, array $npc, array $updates, int $gamets): void {
         } else {
             $columns = pg_fetch_all(dps_query($conn,"SELECT n.column_name FROM information_schema.columns n
                 JOIN information_schema.columns h ON h.table_schema='public' AND h.table_name='core_npc_master_history' AND h.column_name=n.column_name
-                WHERE n.table_schema='public' AND n.table_name='core_npc_master' AND n.column_name<>'id' ORDER BY n.ordinal_position")) ?: [];
+                WHERE n.table_schema='public' AND n.table_name='core_npc_master' AND n.column_name NOT IN ('id','created') ORDER BY n.ordinal_position")) ?: [];
             $names = implode(',',array_map(static fn($column)=>pg_escape_identifier($conn,$column['column_name']),$columns));
-            dps_query($conn,"INSERT INTO public.core_npc_master_history(npc_id,$names) SELECT id,$names FROM public.core_npc_master WHERE id=$1",[(int)$npc['id']]);
+            // created is UTC, as in every other history writer; the column default uses the database timezone.
+            dps_query($conn,"INSERT INTO public.core_npc_master_history(npc_id,$names,created) SELECT id,$names,timezone('UTC',now()) FROM public.core_npc_master WHERE id=$1",[(int)$npc['id']]);
         }
         $values[]=$gamets; $sets[]='gamets_last_updated=$'.count($values);
         $values[]=(int)$npc['id'];
