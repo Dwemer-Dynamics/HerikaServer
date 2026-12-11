@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><b>AI Framework for Skyrim.</b><br>Server and dashboard</p>
+<p align="center"><b>AI Framework for Skyrim and Skyrim VR.</b><br>Server and dashboard</p>
 
 ## Looking for CHIM?
 
