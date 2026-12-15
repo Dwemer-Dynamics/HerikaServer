@@ -844,9 +844,8 @@ function chimNpcManagerSave(array $input, array $profiles): array
         if ($saved === false) {
             throw new RuntimeException('NPC update failed');
         }
-        // Every manual profile edit belongs to the last save, even without relationship fields.
-        if (function_exists('chimRelationshipTimelineStamp')) {
-            chimRelationshipTimelineStamp($id, chimLastSaveGameTS());
+        if ($relationshipChanged && function_exists('chimRelationshipTimelineStamp')) {
+            chimRelationshipTimelineStamp($id);
         }
         (new NpcMaster())->backupNpcById($id);
     } finally {
