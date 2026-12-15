@@ -726,7 +726,7 @@ details[open] > .llm-summary .llm-summary-chevron::before {
     max-height: 72vh;
 }
 
-
+.loading-overlay {
     position: fixed;
     inset: 0;
     background: rgba(0, 0, 0, 0.75);
