@@ -4,25 +4,6 @@
 // page in-process and renders its controls inside the shared shell, so only the
 // document chrome and asset URLs adapt while server-owned operations stay here.
 $ptmFragment = defined('DWEMER_STORAGE_FRAGMENT') && DWEMER_STORAGE_FRAGMENT === true;
-$ptmSharedRoute = null;
-if (!$ptmFragment) {
-    // Shared compatibility policy lives in one place: redirect a bookmarked view,
-    // refuse stale writes, and stay standalone when the Dashboard is absent.
-    $ptmRouteHelper = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'lib'
-        . DIRECTORY_SEPARATOR . 'storage_manager_route.php';
-    if (is_file($ptmRouteHelper)) {
-        require_once $ptmRouteHelper;
-        dwemerStorageRedirect('chim', 'manage');
-    }
-    $ptmDashboardFile = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Dwemer-Dashboard'
-        . DIRECTORY_SEPARATOR . 'data_manager.php';
-    if (is_file($ptmDashboardFile)) {
-        $ptmScript = str_replace(DIRECTORY_SEPARATOR, '/', (string)($_SERVER['SCRIPT_NAME'] ?? ''));
-        $ptmServerPos = strpos($ptmScript, '/HerikaServer/ui/');
-        $ptmPrefix = $ptmServerPos !== false ? substr($ptmScript, 0, $ptmServerPos) : '';
-        $ptmSharedRoute = $ptmPrefix . '/Dwemer-Dashboard/data_manager.php';
-    }
-}
 
 $enginePath = dirname(__DIR__) . DIRECTORY_SEPARATOR;
 
@@ -88,16 +69,9 @@ if ($ptmFragment) {
     }
 }
 
-// Where the combined backup/maintenance tools live for this install.
-$ptmDatabaseToolsUrl = $webRoot . '/ui/import_db.php';
-$ptmDatabaseToolsLabel = 'Database Manager';
-if ($ptmFragment) {
-    $ptmDatabaseToolsUrl = 'data_manager.php?mod=shared&view=databases';
-    $ptmDatabaseToolsLabel = 'Shared databases';
-} elseif ($ptmSharedRoute !== null) {
-    $ptmDatabaseToolsUrl = $ptmSharedRoute . '?mod=shared&view=databases';
-    $ptmDatabaseToolsLabel = 'Shared databases';
-}
+// CHIM database tools live on this server.
+// The Database tab of this server's Control Panel embeds ui/import_db.php.
+$ptmDatabaseToolsUrl = $webRoot . '/ui/control_panel.php?tab=dbmgr';
 
 // DB connection details (aligned with import_db.php)
 $host = 'localhost';
@@ -738,8 +712,8 @@ $csrfField = '<input type="hidden" name="csrf_token" value="'.h($csrfToken).'">'
 
     <div class="content-section full-width-section">
         <div class="help-text" style="margin-top: 12px;">
-            For backups, exports, and maintenance, use the
-            <a href="<?php echo htmlspecialchars($ptmDatabaseToolsUrl, ENT_QUOTES, 'UTF-8'); ?>"<?php echo ($isEmbed && !$ptmFragment) ? ' target="_top"' : ''; ?> style="color:#ffb862;"><?php echo htmlspecialchars($ptmDatabaseToolsLabel, ENT_QUOTES, 'UTF-8'); ?></a>.
+            For CHIM database backups, repairs and resets, use the
+            <a href="<?php echo htmlspecialchars($ptmDatabaseToolsUrl, ENT_QUOTES, 'UTF-8'); ?>" target="_top" style="color:#ffb862;">Database tools</a>.
             To remove old logs and extra automatic saves, use the <a href="#retention-section" style="color:#ffb862;">Cleanup</a> panel below.
         </div>
     </div>

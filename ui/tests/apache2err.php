@@ -1,3497 +1,1589 @@
 <?php
-error_reporting(E_ALL);
-ini_set('display_errors', 'On');
+// CHIM Server Logs: read-only viewer for this server's own log/ files.
+// Ported from the DwemerDistro log viewer; only fixed server-side paths are read.
+error_reporting(E_ERROR);
 
-require_once(__DIR__.DIRECTORY_SEPARATOR."../profile_loader.php");
-require_once(__DIR__.DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."..".DIRECTORY_SEPARATOR."lib".DIRECTORY_SEPARATOR."logger.php");
+function h(mixed $value): string
+{
+    return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+}
 
-// Database connection details
-$host = 'localhost';
-$port = '5432';
-$dbname = 'dwemer';
-$schema = 'public';
-$username = 'dwemer';
-$password = 'dwemer';
+// Turns a log source id into a safe HTML id fragment.
+function sanitizeId(string $value): string
+{
+    $value = strtolower(trim($value));
+    $value = preg_replace('/[^a-z0-9_]+/', '_', $value) ?? $value;
+    $value = trim($value, '_');
+    return $value === '' ? 'log' : $value;
+}
 
-// Connect to the database
-$conn = pg_connect("host=$host port=$port dbname=$dbname user=$username password=$password");
-
-// Resolve MCP host from conf_opts (fallback to localhost)
-$mcpHost = 'localhost';
-if ($conn) {
-    $mcpRes = @pg_query($conn, "SELECT value FROM conf_opts WHERE id='Network/WSL_IP' LIMIT 1");
-    if ($mcpRes && pg_num_rows($mcpRes) > 0) {
-        $mcpRow = pg_fetch_assoc($mcpRes);
-        if (!empty($mcpRow['value'])) {
-            $mcpHost = trim((string)$mcpRow['value']);
-        }
+// Reads the last $lines lines of a file backwards in chunks, so large logs stay cheap.
+function tailFile(string $filepath, int $lines = 6000): array
+{
+    if (!is_file($filepath) || !is_readable($filepath)) {
+        return [];
     }
-}
 
-$TITLE = "🌲 CHIM Server Logs";
-
-// Auto-trim logs setting (chim_meta.settings)
-$autoTrimEnabled = true; // default enabled
-
-// Handle toggle request
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'toggle_auto_trim_logs') {
-    try {
-        // Ensure chim_meta.settings exists
-        @pg_query($conn, "CREATE SCHEMA IF NOT EXISTS chim_meta");
-        @pg_query($conn, "CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
-
-        // Read current value
-        $res = @pg_query($conn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
-        $val = 'true';
-        if ($res && pg_num_rows($res) > 0) {
-            $row = pg_fetch_assoc($res);
-            $current = strtolower(trim((string)$row['value']));
-            $val = in_array($current, ['true','1','yes','on']) ? 'false' : 'true';
-        }
-        // Upsert
-        @pg_query($conn, "INSERT INTO chim_meta.settings(key,value) VALUES ('AUTO_TRIM_LOGS_ENABLED', '".$val."') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value");
-    } catch (Throwable $e) { /* ignore */ }
-    // Redirect back (PRG)
-    header('Location: '.$_SERVER['PHP_SELF']);
-    exit;
-}
-
-// Read current value (default true if missing)
-try {
-    @pg_query($conn, "CREATE SCHEMA IF NOT EXISTS chim_meta");
-    @pg_query($conn, "CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
-    $res = @pg_query($conn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
-    if ($res && pg_num_rows($res) > 0) {
-        $row = pg_fetch_assoc($res);
-        $autoTrimEnabled = in_array(strtolower(trim((string)$row['value'])), ['true','1','yes','on']);
-    } else {
-        // Persist default true
-        @pg_query($conn, "INSERT INTO chim_meta.settings(key,value) VALUES ('AUTO_TRIM_LOGS_ENABLED','true') ON CONFLICT (key) DO NOTHING");
-        $autoTrimEnabled = true;
-    }
-} catch (Throwable $e) { /* ignore */ }
-
-ob_start();
-
-include(__DIR__.DIRECTORY_SEPARATOR."../tmpl/head.html");
-
-$debugPaneLink = false;
-$isEmbedded = (isset($_GET['embed']) && $_GET['embed']);
-if (!$isEmbedded) {
-    include(__DIR__.DIRECTORY_SEPARATOR."../tmpl/navbar.php");
-}
-
-$logPath = __DIR__ . '/../../log/';
-$distroLogPath = $logPath . 'apache_error.log';
-$chimLogPath = $logPath . 'chim.log';
-$llmOutputPath = $logPath . 'output_from_llm.log';
-$llmContextPath = $logPath . 'context_sent_to_llm.log';
-$pluginOutputPath = $logPath . 'output_to_plugin.log';
-$sttLogPath = $logPath . 'stt.log';
-$visionLogPath = $logPath . 'vision.log';
-$debugStreamLogPath = $logPath . 'debugStream.log';
-$llmContextFastPath = $logPath . 'context_sent_to_llm_fast.log';
-$monitorLogPath = $logPath . 'monitor.log';
-$serviceLogPath = $logPath . 'service.log';
-
-// Function to get the last N lines of a file
-function tail($filepath, $lines = 2000) {
-    $file = @fopen($filepath, "r");
+    $file = @fopen($filepath, 'r');
     if (!$file) {
         return [];
     }
 
-    $buffer = 4096;
+    $bufferSize = 4096;
     $output = [];
-    $chunk = "";
+    $chunk = '';
 
-    fseek($file, -1, SEEK_END);
-    $pos = ftell($file);
+    fseek($file, 0, SEEK_END);
+    $position = ftell($file);
+    if ($position === false) {
+        fclose($file);
+        return [];
+    }
 
-    while ($pos > 0 && count($output) < $lines) {
-        $len = min($pos, $buffer);
-        $pos -= $len;
-        fseek($file, $pos);
-        $chunk = fread($file, $len) . $chunk;
-        
-        while (($nl = strrpos($chunk, "\n")) !== false && count($output) < $lines) {
-            array_unshift($output, substr($chunk, $nl + 1));
-            $chunk = substr($chunk, 0, $nl);
+    while ($position > 0 && count($output) < $lines) {
+        $readLength = min($position, $bufferSize);
+        $position -= $readLength;
+        fseek($file, $position);
+        $chunk = fread($file, $readLength) . $chunk;
+
+        while (($newlinePos = strrpos($chunk, "\n")) !== false && count($output) < $lines) {
+            $line = rtrim(substr($chunk, $newlinePos + 1), "\r\n");
+            array_unshift($output, $line);
+            $chunk = substr($chunk, 0, $newlinePos);
         }
     }
 
-    if ($chunk !== "" && count($output) < $lines) {
+    $chunk = rtrim($chunk, "\r\n");
+    if ($chunk !== '' && count($output) < $lines) {
         array_unshift($output, $chunk);
     }
 
     fclose($file);
-    // Return the last N lines (already in reverse order - newest first)
-    return array_slice($output, 0, $lines);
+    return $output;
 }
 
-// Function to read regular log files
-function readRegularLog($logPath, $logName) {
-    // Clear file stat cache to ensure fresh file status
-    clearstatcache(true, $logPath);
-    
-    // Attempt to create log file if it doesn't exist
-    if (!file_exists($logPath)) {
-        $logDir = dirname($logPath);
-        if (!is_dir($logDir)) {
-            @mkdir($logDir, 0755, true);
-        }
-        @touch($logPath);
-        @chmod($logPath, 0644);
-        clearstatcache(true, $logPath);
+function normalizeLogLevel(string $value): string
+{
+    $level = strtolower(trim($value));
+    if ($level === '') {
+        return '';
     }
-    
-    $fileExists = file_exists($logPath);
-    
-    // Attempt to fix permissions if file exists but isn't readable
-    if ($fileExists && !is_readable($logPath)) {
-        @chmod($logPath, 0644);
-        clearstatcache(true, $logPath);
-    }
-    
-    $fileReadable = $fileExists && is_readable($logPath);
-    $fileSize = $fileExists ? @filesize($logPath) : 0;
-    
-    if ($fileExists && $fileReadable) {
-        $log = tail($logPath, 2000); // Get last 2000 lines
-        $sanitizedId = sanitizeId($logName);
 
-        echo '<div class="section-header">';
-        echo "<h2>$logName</h2>";
-        echo '<button class="expand-button" onclick="openModal(\'' . $sanitizedId . 'Modal\', \'' . $sanitizedId . 'Container\')">';
-        echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
-        echo '</button>';
-        echo '</div>';
-        echo '<div class="search-container">';
-        echo '<input type="text" class="search-input" placeholder="Search in ' . htmlspecialchars($logName) . '..." data-target="' . $sanitizedId . 'Container">';
-        echo '</div>';
-        
-        // Add log level filter controls
-        echo '<div class="log-filter-container" id="' . $sanitizedId . 'FilterContainer">';
-        echo '<div class="filter-header">Filter by Level:</div>';
-        echo '<div class="filter-controls">';
-        echo '<button class="filter-btn filter-btn-sm" onclick="selectAllLevels(\'' . $sanitizedId . '\')">All</button>';
-        echo '<button class="filter-btn filter-btn-sm" onclick="selectNoLevels(\'' . $sanitizedId . '\')">None</button>';
-        echo '</div>';
-        echo '<div class="filter-checkboxes">';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="' . $sanitizedId . '" data-level="error" checked><span class="filter-badge error-badge">Error <span class="level-count" id="' . $sanitizedId . '-error-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="' . $sanitizedId . '" data-level="warn" checked><span class="filter-badge warn-badge">Warn <span class="level-count" id="' . $sanitizedId . '-warn-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="' . $sanitizedId . '" data-level="info"><span class="filter-badge info-badge">Info <span class="level-count" id="' . $sanitizedId . '-info-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="' . $sanitizedId . '" data-level="debug"><span class="filter-badge debug-badge">Debug <span class="level-count" id="' . $sanitizedId . '-debug-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="' . $sanitizedId . '" data-level="trace"><span class="filter-badge trace-badge">Trace <span class="level-count" id="' . $sanitizedId . '-trace-count">0</span></span></label>';
-        echo '</div>';
-        echo '</div>';
-        
-        echo '<div class="log-container" id="' . $sanitizedId . 'Container">';
-
-        if (empty($log)) {
-            echo '<p class="info-message" style="color: #888; padding: 20px;">Log file is empty (size: ' . $fileSize . ' bytes)</p>';
-        } else {
-            $entries = [];
-            foreach ($log as $line) {
-                if (preg_match('/^\[(.*?)\]\s+\[(.*?)\](.*)$/', $line, $matches)) {
-                    $timestamp = $matches[1];
-                    $level = strtolower(trim($matches[2]));
-                    $message = trim($matches[3]);
-
-                    $entries[] = [
-                        'timestamp' => $timestamp,
-                        'level' => $level,
-                        'message' => $message,
-                        'raw_time' => strtotime($timestamp)
-                    ];
-                } else {
-                    // For lines that don't match the expected format
-                    $entries[] = [
-                        'message' => $line,
-                        'raw_time' => 0  // Default timestamp for sorting
-                    ];
-                }
-            }
-
-            // Sort entries by timestamp in descending order (newest first)
-            usort($entries, function($a, $b) {
-                return $b['raw_time'] - $a['raw_time'];
-            });
-
-            foreach ($entries as $entry) {
-                $levelClass = '';
-                if (isset($entry['level'])) {
-                    switch ($entry['level']) {
-                        case 'error':
-                            $levelClass = 'error-level';
-                            break;
-                        case 'warn':
-                        case 'warning':
-                            $levelClass = 'warn-level';
-                            break;
-                        case 'info':
-                            $levelClass = 'info-level';
-                            break;
-                        case 'debug':
-                            $levelClass = 'debug-level';
-                            break;
-                        case 'trace':
-                            $levelClass = 'trace-level';
-                            break;
-                    }
-
-                    echo '<div class="log-entry ' . $levelClass . '" data-level="' . htmlspecialchars($entry['level']) . '">';
-                    $isoTimestamp = timestampToISO8601($entry['timestamp']);
-                    if ($isoTimestamp !== null) {
-                        echo '<div class="timestamp" data-utc="' . htmlspecialchars($isoTimestamp) . '">' . htmlspecialchars($entry['timestamp']) . '</div>';
-                    } else {
-                        echo '<div class="timestamp">' . htmlspecialchars($entry['timestamp']) . '</div>';
-                    }
-                    echo '<div class="log-level">' . htmlspecialchars($entry['level']) . '</div>';
-                    echo '<div class="log-message">' . htmlspecialchars($entry['message']) . '</div>';
-                    echo '</div>';
-                } else {
-                    echo '<div class="log-entry">';
-                    echo '<div class="log-message">' . htmlspecialchars($entry['message']) . '</div>';
-                    echo '</div>';
-                }
-            }
-        }
-
-        echo '</div>';
-    } else {
-        // Detailed error message
-        $errorDetails = [];
-        if (!$fileExists) {
-            $errorDetails[] = 'File does not exist';
-        } else {
-            $errorDetails[] = 'File exists';
-            if (!$fileReadable) {
-                $perms = @fileperms($logPath);
-                $errorDetails[] = 'Not readable (permissions: ' . ($perms ? sprintf('%o', $perms & 0777) : 'unknown') . ')';
-                $errorDetails[] = 'Attempted automatic permission fix (0644)';
-            }
-        }
-        echo '<p class="error-message">Log file not accessible: ' . htmlspecialchars($logPath) . '<br>';
-        echo '<small style="color: #aaa;">Details: ' . implode(', ', $errorDetails) . '</small><br>';
-        echo '<small style="color: #ff9800;">Try refreshing the page. If the issue persists, manually run: <code>chmod 644 ' . htmlspecialchars($logPath) . '</code></small></p>';
-    }
-}
-
-// Function to read LLM output logs with timestamp grouping
-function readLLMOutputLog($logPath, $logName) {
-    // Clear file stat cache to ensure fresh file status
-    clearstatcache(true, $logPath);
-    
-    // Attempt to create log file if it doesn't exist
-    if (!file_exists($logPath)) {
-        $logDir = dirname($logPath);
-        if (!is_dir($logDir)) {
-            @mkdir($logDir, 0755, true);
-        }
-        @touch($logPath);
-        @chmod($logPath, 0644);
-        clearstatcache(true, $logPath);
-    }
-    
-    $fileExists = file_exists($logPath);
-    
-    // Attempt to fix permissions if file exists but isn't readable
-    if ($fileExists && !is_readable($logPath)) {
-        @chmod($logPath, 0644);
-        clearstatcache(true, $logPath);
-    }
-    
-    $fileReadable = $fileExists && is_readable($logPath);
-    $fileSize = $fileExists ? @filesize($logPath) : 0;
-    
-    if ($fileExists && $fileReadable) {
-        $log = tail($logPath, 2000); // Ensure we're getting 2000 lines
-        $sanitizedId = sanitizeId($logName);
-
-        echo '<div class="section-header">';
-        echo "<h2>$logName</h2>";
-        echo '<button class="expand-button" onclick="openModal(\'' . $sanitizedId . 'Modal\', \'' . $sanitizedId . 'Container\')">';
-        echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
-        echo '</button>';
-        echo '</div>';
-        echo '<div class="search-container">';
-        echo '<input type="text" class="search-input" placeholder="Search in ' . htmlspecialchars($logName) . '..." data-target="' . $sanitizedId . 'Container">';
-        echo '</div>';
-        echo '<div class="log-container" id="' . $sanitizedId . 'Container">';
-
-        if (empty($log)) {
-            echo '<p class="info-message" style="color: #888; padding: 20px;">Log file is empty (size: ' . $fileSize . ' bytes)</p>';
-        } else {
-            $currentBlock = [];
-            $inBlock = false;
-            $blocks = [];
-
-            foreach ($log as $line) {
-                $line = trim($line);
-                
-                // Check for timestamp block start
-                if (preg_match('/^(?:==\s+)?(\d{4}-\d{2}-\d{2}T[\d:]+\+\d{2}:\d{2})\s+START$/', $line, $matches)) {
-                    if ($inBlock && !empty($currentBlock)) {
-                        $blocks[] = $currentBlock;
-                    }
-                    $currentBlock = ['start_time' => $matches[1], 'content' => []];
-                    $inBlock = true;
-                    continue;
-                }
-                
-                // Check for end timestamp
-                if (preg_match('/^(\d{4}-\d{2}-\d{2}T[\d:]+\+\d{2}:\d{2})\s+END$/', $line, $matches)) {
-                    if ($inBlock && !empty($currentBlock)) {
-                        $currentBlock['end_time'] = $matches[1];
-                        $blocks[] = $currentBlock;
-                    }
-                    $inBlock = false;
-                    $currentBlock = [];
-                    continue;
-                }
-                
-                // Skip the == markers
-                if ($line === '==' || empty($line)) {
-                    continue;
-                }
-                
-                // Add content to current block
-                if ($inBlock && !empty($line)) {
-                    $currentBlock['content'][] = $line;
-                }
-            }
-            
-            // Add any remaining block
-            if ($inBlock && !empty($currentBlock)) {
-                $blocks[] = $currentBlock;
-            }
-
-            // Output blocks in reverse order (newest first)
-            foreach (array_reverse($blocks) as $block) {
-                outputLLMBlock($block);
-            }
-        }
-
-        echo '</div>';
-    } else {
-        // Detailed error message
-        $errorDetails = [];
-        if (!$fileExists) {
-            $errorDetails[] = 'File does not exist';
-        } else {
-            $errorDetails[] = 'File exists';
-            if (!$fileReadable) {
-                $perms = @fileperms($logPath);
-                $errorDetails[] = 'Not readable (permissions: ' . ($perms ? sprintf('%o', $perms & 0777) : 'unknown') . ')';
-                $errorDetails[] = 'Attempted automatic permission fix (0644)';
-            }
-        }
-        echo '<p class="error-message">Log file not accessible: ' . htmlspecialchars($logPath) . '<br>';
-        echo '<small style="color: #aaa;">Details: ' . implode(', ', $errorDetails) . '</small><br>';
-        echo '<small style="color: #ff9800;">Try refreshing the page. If the issue persists, manually run: <code>chmod 644 ' . htmlspecialchars($logPath) . '</code></small></p>';
-    }
-}
-
-// Helper function to output an LLM block
-function outputLLMBlock($block) {
-    if (empty($block) || empty($block['content'])) return;
-    
-    echo '<div class="log-entry llm-block">';
-    echo '<div class="timestamp">';
-    echo '<span class="time-label">Start:</span> <span class="time-value" data-utc="' . htmlspecialchars($block['start_time']) . '">' . htmlspecialchars($block['start_time']) . '</span>';
-    if (isset($block['end_time'])) {
-        echo ' <span class="time-separator">→</span> ';
-        echo '<span class="time-label">End:</span> <span class="time-value" data-utc="' . htmlspecialchars($block['end_time']) . '">' . htmlspecialchars($block['end_time']) . '</span>';
-    }
-    echo '<span class="copy-llm-btn" title="Copy to clipboard">📋</span>';
-    echo '</div>';
-    echo '<div class="log-message">';
-    foreach ($block['content'] as $line) {
-        if (trim($line) !== '') {
-            echo '<div class="llm-content">' . htmlspecialchars($line) . '</div>';
-        }
-    }
-    echo '</div>';
-    echo '</div>';
-}
-
-// Function to read LLM context logs with timestamp grouping
-function readLLMContextLog($logPath, $logName) {
-    if (file_exists($logPath) && is_readable($logPath)) {
-        $log = tail($logPath, 2000); // Get last 2000 lines
-        $sanitizedId = sanitizeId($logName);
-
-        echo '<div class="section-header">';
-        echo "<h2>$logName</h2>";
-        echo '<button class="expand-button" onclick="openModal(\'' . $sanitizedId . 'Modal\', \'' . $sanitizedId . 'Container\')">';
-        echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
-        echo '</button>';
-        echo '</div>';
-        echo '<div class="search-container">';
-        echo '<input type="text" class="search-input" placeholder="Search in ' . htmlspecialchars($logName) . '..." data-target="' . $sanitizedId . 'Container">';
-        echo '</div>';
-        echo '<div class="log-container" id="' . $sanitizedId . 'Container">';
-
-        $blocks = [];
-        $currentBlock = null;
-        $currentContent = '';
-        $lastTimestamp = null;
-        $tempBlock = [];
-
-        // First pass: collect all blocks
-        foreach ($log as $line) {
-            $line = rtrim($line);
-            
-            if ($line === '=') {
-                if ($currentBlock && !empty($currentContent)) {
-                    $currentBlock['content'] = $currentContent;
-                    $tempBlock[] = $currentBlock;
-                    $currentContent = '';
-                }
-                continue;
-            }
-            
-            if (preg_match('/^\d{4}-\d{2}-\d{2}T[\d:]+\+\d{2}:\d{2}$/', $line)) {
-                if ($lastTimestamp !== $line) {
-                    if ($currentBlock && !empty($currentContent)) {
-                        $currentBlock['content'] = $currentContent;
-                        $tempBlock[] = $currentBlock;
-                    }
-                    $currentBlock = ['timestamp' => $line];
-                    $currentContent = '';
-                    $lastTimestamp = $line;
-                }
-                continue;
-            }
-            
-            if ($currentBlock && !empty($line)) {
-                $currentContent .= $line . "\n";
-            }
-        }
-        
-        // Add final block if exists
-        if ($currentBlock && !empty($currentContent)) {
-            $currentBlock['content'] = $currentContent;
-            $tempBlock[] = $currentBlock;
-        }
-
-        // Sort blocks by timestamp in descending order (newest first)
-        usort($tempBlock, function($a, $b) {
-            return strtotime($b['timestamp']) - strtotime($a['timestamp']);
-        });
-
-        // Output sorted blocks
-        foreach ($tempBlock as $block) {
-            outputLLMContextBlock($block);
-        }
-
-        echo '</div>';
-    } else {
-        echo '<p class="error-message">Log file not found or not readable at: ' . htmlspecialchars($logPath) . '</p>';
-    }
-}
-
-// Helper function to output an LLM context block
-function outputLLMContextBlock($block) {
-    if (empty($block) || empty($block['content'])) return;
-    
-    echo '<div class="log-entry llm-block">';
-    echo '<div class="timestamp">';
-    echo '<span class="time-label">Time:</span> <span class="time-value" data-utc="' . htmlspecialchars($block['timestamp']) . '">' . htmlspecialchars($block['timestamp']) . '</span>';
-    echo '<span class="copy-llm-btn" title="Copy to clipboard">📋</span>';
-    echo '</div>';
-    echo '<div class="log-message">';
-    
-    // Format the content without syntax highlighting
-    $content = trim($block['content']);
-    echo '<pre class="llm-content">' . htmlspecialchars($content) . '</pre>';
-    
-    echo '</div>';
-    echo '</div>';
-}
-
-// Function to read and filter the error log from a given path
-function readErrorLog($errorLogPath, $logType) {
-    if (file_exists($errorLogPath) && is_readable($errorLogPath)) {
-        $errorLog = tail($errorLogPath, 2000); // Get last 2000 lines
-
-        echo '<div class="section-header">';
-        echo "<h2>$logType</h2>";
-        echo '<button class="expand-button" onclick="openModal(\'errorLogModal\', \'errorLogContainer\')">';
-        echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
-        echo '</button>';
-        echo '</div>';
-        echo '<div class="search-container">';
-        echo '<input type="text" class="search-input" placeholder="Search in Apache Error Log..." data-target="errorLogContainer">';
-        echo '</div>';
-        
-        // Add log level filter controls for Apache error log
-        echo '<div class="log-filter-container" id="errorLogFilterContainer">';
-        echo '<div class="filter-header">Filter by Level:</div>';
-        echo '<div class="filter-controls">';
-        echo '<button class="filter-btn filter-btn-sm" onclick="selectAllLevels(\'errorLog\')">All</button>';
-        echo '<button class="filter-btn filter-btn-sm" onclick="selectNoLevels(\'errorLog\')">None</button>';
-        echo '</div>';
-        echo '<div class="filter-checkboxes">';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="errorLog" data-level="error" checked><span class="filter-badge error-badge">Error <span class="level-count" id="errorLog-error-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="errorLog" data-level="warn" checked><span class="filter-badge warn-badge">Warn <span class="level-count" id="errorLog-warn-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="errorLog" data-level="notice"><span class="filter-badge notice-badge">Notice <span class="level-count" id="errorLog-notice-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="errorLog" data-level="info"><span class="filter-badge info-badge">Info <span class="level-count" id="errorLog-info-count">0</span></span></label>';
-        echo '<label class="filter-checkbox"><input type="checkbox" class="level-filter" data-container="errorLog" data-level="debug"><span class="filter-badge debug-badge">Debug <span class="level-count" id="errorLog-debug-count">0</span></span></label>';
-        echo '</div>';
-        echo '</div>';
-        
-        echo '<div class="log-container" id="errorLogContainer">';
-        
-        $entries = [];
-        $lineNumber = 0; // Used for fallback sorting when timestamps can't be parsed
-        
-        foreach ($errorLog as $line) {
-            $lineNumber++;
-            // Match any Apache log entry with timestamp and module
-            if (preg_match('/^\[(.*?)\]\s+\[(.*?)\]/', $line, $matches)) {
-                $timestamp = $matches[1];
-                $module = $matches[2];
-                $message = preg_replace('/^\[.*?\]\s+\[.*?\]\s+\[.*?\]\s+/', '', $line);
-
-                // Parse Apache timestamp - handle multiple formats
-                $rawTime = parseApacheTimestamp($timestamp);
-                // If parsing fails, use current time minus line number for ordering
-                if ($rawTime === false) {
-                    $rawTime = time() - (count($errorLog) - $lineNumber);
-                }
-
-                // Determine log level
-                $level = 'info'; // default
-                $levelClass = '';
-                
-                if (stripos($line, ':error]') !== false || stripos($line, ' error:') !== false) {
-                    $level = 'error';
-                    $levelClass = 'error-level';
-                } elseif (stripos($line, ':warn]') !== false || stripos($line, ' warn:') !== false || stripos($line, 'warning') !== false) {
-                    $level = 'warn';
-                    $levelClass = 'warn-level';
-                } elseif (stripos($line, ':notice]') !== false || stripos($line, ' notice:') !== false) {
-                    $level = 'notice';
-                    $levelClass = 'notice-level';
-                } elseif (stripos($line, ':info]') !== false || stripos($line, ' info:') !== false) {
-                    $level = 'info';
-                    $levelClass = 'info-level';
-                } elseif (stripos($line, ':debug]') !== false || stripos($line, ' debug:') !== false) {
-                    $level = 'debug';
-                    $levelClass = 'debug-level';
-                }
-
-                // Always add entry to array (no filtering at PHP level)
-                $entries[] = [
-                    'timestamp' => $timestamp,
-                    'module' => $module,
-                    'message' => $message,
-                    'level' => $level,
-                    'level_class' => $levelClass,
-                    'raw_time' => $rawTime,
-                    'line_order' => $lineNumber // Preserve file order as secondary sort
-                ];
-            }
-        }
-
-        // Sort entries by timestamp in descending order (newest first)
-        // Use line order as secondary sort for entries with same timestamp
-        usort($entries, function($a, $b) {
-            if ($a['raw_time'] == $b['raw_time']) {
-                return $b['line_order'] - $a['line_order']; // Later in file = more recent
-            }
-            return $b['raw_time'] - $a['raw_time'];
-        });
-
-        foreach ($entries as $entry) {
-            echo '<div class="log-entry ' . $entry['level_class'] . '" data-level="' . htmlspecialchars($entry['level']) . '">';
-            $isoTimestamp = timestampToISO8601($entry['timestamp']);
-            if ($isoTimestamp !== null) {
-                echo '<div class="timestamp" data-utc="' . htmlspecialchars($isoTimestamp) . '">' . htmlspecialchars($entry['timestamp']) . '</div>';
-            } else {
-                echo '<div class="timestamp">' . htmlspecialchars($entry['timestamp']) . '</div>';
-            }
-            echo '<div class="log-level">' . strtoupper(htmlspecialchars($entry['level'])) . '</div>';
-            echo '<div class="log-module">' . htmlspecialchars($entry['module']) . '</div>';
-            echo '<div class="log-message">' . htmlspecialchars($entry['message']) . '</div>';
-            echo '</div>';
-        }
-        
-        echo '</div>';
-    } else {
-        echo '<p class="error-message">Error log file not found or not readable at: ' . htmlspecialchars($errorLogPath) . '</p>';
-    }
-}
-
-// Helper function to parse Apache timestamp formats
-function parseApacheTimestamp($timestamp) {
-    // Common Apache timestamp formats
-    $formats = [
-        'D M d H:i:s.u Y',           // Wed Dec 25 12:34:56.789123 2024
-        'D M d H:i:s Y',             // Wed Dec 25 12:34:56 2024
-        'Y-m-d H:i:s.u',             // 2024-12-25 12:34:56.789123
-        'Y-m-d H:i:s',               // 2024-12-25 12:34:56
-        'd/M/Y:H:i:s O',             // 25/Dec/2024:12:34:56 +0000
-        'd/M/Y H:i:s',               // 25/Dec/2024 12:34:56
-        'M d H:i:s',                 // Dec 25 12:34:56 (current year assumed)
+    $map = [
+        'warning' => 'warn',
+        'warn' => 'warn',
+        'notice' => 'info',
+        'information' => 'info',
+        'info' => 'info',
+        'debug' => 'debug',
+        'trace' => 'trace',
+        'critical' => 'error',
+        'crit' => 'error',
+        'fatal' => 'error',
+        'alert' => 'error',
+        'emerg' => 'error',
+        'emergency' => 'error',
+        'error' => 'error',
     ];
-    
-    foreach ($formats as $format) {
-        $date = DateTime::createFromFormat($format, $timestamp);
-        if ($date !== false) {
-            return $date->getTimestamp();
-        }
-    }
-    
-    // Try strtotime as fallback
-    $time = strtotime($timestamp);
-    if ($time !== false) {
-        return $time;
-    }
-    
-    return false;
+
+    return $map[$level] ?? '';
 }
 
-// Helper function to convert timestamp string to ISO 8601 format for timezone conversion
-function timestampToISO8601($timestamp) {
-    // Try to parse the timestamp
-    $time = parseApacheTimestamp($timestamp);
-    if ($time !== false) {
-        // Create DateTime object from timestamp (assumes server timezone)
-        $date = new DateTime('@' . $time);
-        // Convert to UTC and return ISO 8601
-        $date->setTimezone(new DateTimeZone('UTC'));
-        return $date->format('c'); // ISO 8601 format
+// True when a whole line is just a level word, as some loggers print it on its own line.
+function isStandaloneLevelToken(string $value): bool
+{
+    return preg_match('/^(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|CRIT(?:ICAL)?|FATAL)$/i', trim($value)) === 1;
+}
+
+function normalizePhpSeverity(string $value): string
+{
+    $severity = strtolower(trim($value));
+    if ($severity === '') {
+        return '';
     }
-    
-    // If parsing fails, try strtotime directly
-    $time = strtotime($timestamp);
-    if ($time !== false) {
-        $date = new DateTime('@' . $time);
-        $date->setTimezone(new DateTimeZone('UTC'));
-        return $date->format('c');
+    if (str_contains($severity, 'fatal') || str_contains($severity, 'parse') || str_contains($severity, 'error')) {
+        return 'error';
     }
-    
-    // If all parsing fails, return null (won't add data-utc attribute)
+    if (str_contains($severity, 'warning') || str_contains($severity, 'deprecated')) {
+        return 'warn';
+    }
+    if (str_contains($severity, 'notice') || str_contains($severity, 'strict')) {
+        return 'info';
+    }
+    return normalizeLogLevel($severity);
+}
+
+// Recognises the first line of a log entry (bracketed, PHP or ISO timestamp formats) and returns its parts.
+function parseStructuredStartLine(string $line): ?array
+{
+    $timestamp = '';
+    $level = '';
+    $message = $line;
+
+    if (preg_match('/^\[(.*?)\]\s+\[(TRACE|DEBUG|INFO|WARN|WARNING|ERROR)\]\s*(.*)$/i', $line, $matches) === 1) {
+        $timestamp = trim($matches[1]);
+        $level = normalizeLogLevel($matches[2]);
+        $message = trim($matches[3]);
+        return [
+            'timestamp' => $timestamp,
+            'level' => $level,
+            'message' => $message === '' ? $line : $message,
+        ];
+    }
+
+    if (
+        preg_match(
+            '/^\[(\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2}:\d{2}(?:\s+(?:UTC|Z|[+\-]\d{2}:?\d{2}|[A-Z]{2,5}))?)\]\s+PHP\s+([^:]+):\s*(.*)$/i',
+            $line,
+            $matches
+        ) === 1
+    ) {
+        $timestamp = trim($matches[1]);
+        $phpSeverity = trim($matches[2]);
+        $level = normalizePhpSeverity($phpSeverity);
+        $phpMessage = trim($matches[3]);
+        $message = 'PHP ' . $phpSeverity . ':';
+        if ($phpMessage !== '') {
+            $message .= ' ' . $phpMessage;
+        }
+        return [
+            'timestamp' => $timestamp,
+            'level' => $level,
+            'message' => $message,
+        ];
+    }
+
+    if (preg_match('/^\[([^\]]+)\]\s+\[([^\]]+)\](?:\s+\[[^\]]+\])?\s*(.*)$/', $line, $matches) === 1) {
+        $timestamp = trim($matches[1]);
+        $token = trim($matches[2]);
+        $parts = explode(':', strtolower($token));
+        $levelToken = trim(end($parts) ?: $token);
+        $level = normalizeLogLevel($levelToken);
+        $message = trim($matches[3]);
+        return [
+            'timestamp' => $timestamp,
+            'level' => $level,
+            'message' => $message === '' ? $line : $message,
+        ];
+    }
+
+    if (preg_match('/^\[([A-Za-z][^\]]*)\]\s*(.*)$/', $line, $matches) === 1) {
+        $token = trim($matches[1]);
+        $message = trim($matches[2]);
+        $level = normalizeLogLevel($token);
+
+        if ($level === '') {
+            $message = '[' . $token . ']' . ($message !== '' ? ' ' . $message : '');
+        }
+
+        return [
+            'timestamp' => '',
+            'level' => $level,
+            'message' => $message === '' ? $line : $message,
+        ];
+    }
+
+    if (
+        preg_match(
+            '/^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*(?:UTC|Z|[+\-]\d{2}:?\d{2}|[A-Z]{2,5}))?)\s+(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|CRIT(?:ICAL)?|FATAL)\b\s*(.*)$/i',
+            $line,
+            $matches
+        ) === 1
+    ) {
+        $timestamp = trim($matches[1]);
+        $level = normalizeLogLevel($matches[2]);
+        $message = trim($matches[3]);
+        return [
+            'timestamp' => $timestamp,
+            'level' => $level,
+            'message' => $message === '' ? $line : $message,
+        ];
+    }
+
+    if (
+        preg_match(
+            '/^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*(?:UTC|Z|[+\-]\d{2}:?\d{2}|[A-Z]{2,5}))?)$/i',
+            $line,
+            $matches
+        ) === 1
+    ) {
+        return [
+            'timestamp' => trim($matches[1]),
+            'level' => '',
+            'message' => '',
+        ];
+    }
+
     return null;
 }
 
-// Helper function to create valid IDs from log names
-function sanitizeId($name) {
-    return preg_replace('/[^a-zA-Z0-9]/', '', $name);
+// Groups raw lines into entries, folding continuation lines into the entry they belong to.
+function parseStructuredLogEntries(array $lines): array
+{
+    $entries = [];
+
+    foreach ($lines as $line) {
+        $line = trim(strval($line));
+        if ($line === '') {
+            continue;
+        }
+
+        $startEntry = parseStructuredStartLine($line);
+        if ($startEntry !== null) {
+            $entries[] = $startEntry;
+            continue;
+        }
+
+        $lastIndex = count($entries) - 1;
+        if ($lastIndex >= 0) {
+            if ($entries[$lastIndex]['level'] === '' && isStandaloneLevelToken($line)) {
+                $entries[$lastIndex]['level'] = normalizeLogLevel($line);
+                continue;
+            }
+
+            if ($entries[$lastIndex]['timestamp'] !== '' || $entries[$lastIndex]['level'] !== '') {
+                $entries[$lastIndex]['message'] = $entries[$lastIndex]['message'] === ''
+                    ? $line
+                    : ($entries[$lastIndex]['message'] . "\n" . $line);
+                continue;
+            }
+        }
+
+        $level = '';
+        if (preg_match('/\b(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|CRIT(?:ICAL)?|FATAL)\b/i', $line, $matches) === 1) {
+            $level = normalizeLogLevel($matches[1]);
+        }
+
+        $entries[] = [
+            'timestamp' => '',
+            'level' => $level,
+            'message' => $line,
+        ];
+    }
+
+    return $entries;
 }
 
-// Function to create and download zip of all logs
-function createLogsZip() {
-    $logPath = realpath(__DIR__ . '/../../log/');
-    $zipName = 'CHIM-Logs.zip';
-    $zipPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $zipName;
-
-    // Create new zip archive
-    $zip = new ZipArchive();
-    if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== TRUE) {
-        Logger::error("Failed to create zip file");
-        return false;
+// Converts a log timestamp to UTC ISO 8601 so the browser can show UTC or local time.
+function timestampToIso8601(string $timestamp): ?string
+{
+    $value = trim($timestamp);
+    if ($value === '') {
+        return null;
     }
 
-    // Add all .log files from the log directory
-    $files = glob($logPath . DIRECTORY_SEPARATOR . '*.log');
-    if (empty($files)) {
-        Logger::warn("No log files found in " . $logPath);
-        $zip->close();
-        return false;
+    $timezoneName = date_default_timezone_get();
+    $tz = new DateTimeZone($timezoneName !== '' ? $timezoneName : 'UTC');
+    $formats = [
+        'Y-m-d H:i:s.u',
+        'Y-m-d H:i:s',
+        'd-M-Y H:i:s T',
+        'd-M-Y H:i:s',
+        'Y-m-d\TH:i:s.uP',
+        'Y-m-d\TH:i:sP',
+        'D M d H:i:s.u Y',
+        'D M d H:i:s Y',
+        DateTime::RFC3339,
+        DateTime::ATOM,
+    ];
+
+    foreach ($formats as $format) {
+        $dt = DateTime::createFromFormat($format, $value, $tz);
+        if ($dt instanceof DateTime) {
+            $dt->setTimezone(new DateTimeZone('UTC'));
+            return $dt->format(DateTime::ATOM);
+        }
     }
 
-    $addedFiles = 0;
-    foreach ($files as $file) {
-        if (is_readable($file)) {
-            $relativePath = basename($file);
-            if ($zip->addFile($file, $relativePath)) {
-                $addedFiles++;
+    $parsed = strtotime($value);
+    if ($parsed !== false) {
+        $dt = new DateTime('@' . strval($parsed));
+        $dt->setTimezone(new DateTimeZone('UTC'));
+        return $dt->format(DateTime::ATOM);
+    }
+
+    return null;
+}
+
+function normalizeLlmNpcName(string $value): string
+{
+    $name = trim(strip_tags($value));
+    if ($name === '') {
+        return '';
+    }
+
+    $name = preg_replace('/\s+/', ' ', $name) ?? $name;
+    $name = trim(stripcslashes($name), " \t\n\r\0\x0B\"',");
+
+    if ($name === '' || strtoupper($name) === '#HERIKA_NAME#') {
+        return '';
+    }
+
+    return $name;
+}
+
+function extractFirstLlmNpcMatch(string $content, array $patterns): string
+{
+    foreach ($patterns as $pattern) {
+        if (preg_match($pattern, $content, $matches) !== 1) {
+            continue;
+        }
+
+        $name = normalizeLlmNpcName(strval($matches[1] ?? ''));
+        if ($name !== '') {
+            return $name;
+        }
+    }
+
+    return '';
+}
+
+// Finds the NPC a logged LLM request or response was for, used as the block title.
+function extractLlmNpcName(string $content, string $mode): string
+{
+    $sharedPatterns = [
+        '/<npc_name>\s*([^<]+?)\s*<\/npc_name>/i',
+        '/\bNPC:\s*([^\r\n<]+?)\s*(?:\r?\n|$)/',
+    ];
+
+    $mode = strtolower(trim($mode));
+    if ($mode === 'llm_output') {
+        return extractFirstLlmNpcMatch($content, array_merge([
+            "/'npc_name'\\s*=>\\s*'((?:\\\\.|[^'])+)'/",
+            '/"npc_name"\s*:\s*"((?:\\\\.|[^"])*)"/',
+            '/"character"\s*:\s*"((?:\\\\.|[^"])*)"/',
+            "/'character'\\s*=>\\s*'((?:\\\\.|[^'])+)'/",
+        ], $sharedPatterns));
+    }
+
+    return extractFirstLlmNpcMatch($content, array_merge([
+        "/'npc_name'\\s*=>\\s*'((?:\\\\.|[^'])+)'/",
+        '/\bDialogue turn for ([^.\r\n]+)\./i',
+        '/\bYou are ([^,\r\n]+), you live in Skyrim\b/i',
+        '/\bYou are ([^,\r\n]+) in a Skyrim adventure\b/i',
+        '/\bYou are ([^,\r\n]+), a character in the Universe of Skyrim\b/i',
+        '/-\s*You are ([^,\r\n]+), a product of a consciousness\b/i',
+    ], $sharedPatterns));
+}
+
+function buildLlmTimeValueHtml(string $timestamp): string
+{
+    $timestamp = trim($timestamp);
+    if ($timestamp === '') {
+        return '<span class="time-value">Unknown time</span>';
+    }
+
+    $iso = timestampToIso8601($timestamp);
+    if ($iso !== null) {
+        return '<span class="time-value" data-utc="' . h($iso) . '" data-timezone-label="UTC">' . h($timestamp) . ' UTC</span>';
+    }
+
+    return '<span class="time-value">' . h($timestamp) . '</span>';
+}
+
+function buildLlmSummaryTimeRangeHtml(string $startTime, string $endTime = ''): string
+{
+    $html = buildLlmTimeValueHtml($startTime);
+    if (trim($endTime) !== '') {
+        $html .= '<span class="time-separator">&rarr;</span>';
+        $html .= buildLlmTimeValueHtml($endTime);
+    }
+
+    return $html;
+}
+
+// Splits context_sent_to_llm logs into timestamped prompt blocks, newest first.
+function parseLlmContextBlocks(array $lines): array
+{
+    $blocks = [];
+    $currentTimestamp = '';
+    $currentContentLines = [];
+    $inPayload = false;
+
+    $pushBlock = static function (string $timestamp, array $contentLines) use (&$blocks): void {
+        $content = rtrim(implode("\n", $contentLines), "\r\n");
+        if ($timestamp === '' || $content === '') {
+            return;
+        }
+        $blocks[] = [
+            'timestamp' => $timestamp,
+            'content' => $content,
+            'npc_name' => extractLlmNpcName($content, 'llm_context'),
+        ];
+    };
+
+    foreach ($lines as $rawLine) {
+        $line = rtrim(strval($rawLine), "\r\n");
+        $trimmed = trim($line);
+
+        if ($trimmed === '=') {
+            if ($currentTimestamp === '') {
+                continue;
+            }
+            if (!$inPayload) {
+                $inPayload = true;
+                continue;
+            }
+
+            $pushBlock($currentTimestamp, $currentContentLines);
+            $currentTimestamp = '';
+            $currentContentLines = [];
+            $inPayload = false;
+            continue;
+        }
+
+        if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+\-]\d{2}:\d{2})$/', $trimmed) === 1) {
+            if ($currentTimestamp !== '' && !empty($currentContentLines)) {
+                $pushBlock($currentTimestamp, $currentContentLines);
+            }
+            $currentTimestamp = $trimmed;
+            $currentContentLines = [];
+            $inPayload = false;
+            continue;
+        }
+
+        if ($currentTimestamp !== '' && $inPayload) {
+            $currentContentLines[] = $line;
+        }
+    }
+
+    if ($currentTimestamp !== '' && !empty($currentContentLines)) {
+        $pushBlock($currentTimestamp, $currentContentLines);
+    }
+
+    usort($blocks, static function (array $a, array $b): int {
+        $aTime = strtotime(strval($a['timestamp'] ?? '')) ?: 0;
+        $bTime = strtotime(strval($b['timestamp'] ?? '')) ?: 0;
+        return $bTime <=> $aTime;
+    });
+
+    return $blocks;
+}
+
+// Splits output_from_llm.log into START/END response blocks, newest first.
+function parseLlmOutputBlocks(array $lines): array
+{
+    $blocks = [];
+    $currentBlock = null;
+    $inBlock = false;
+    $timestampPattern = '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+\-]\d{2}:\d{2})';
+
+    $pushBlock = static function (?array $block) use (&$blocks): void {
+        if (!is_array($block)) {
+            return;
+        }
+        $content = $block['content'] ?? [];
+        if (!is_array($content) || count($content) === 0) {
+            return;
+        }
+        $contentText = trim(implode("\n", array_map('strval', $content)), "\r\n");
+        if ($contentText === '') {
+            return;
+        }
+        $block['npc_name'] = extractLlmNpcName($contentText, 'llm_output');
+        $blocks[] = $block;
+    };
+
+    foreach ($lines as $rawLine) {
+        $line = rtrim(strval($rawLine), "\r\n");
+        $trimmed = trim($line);
+        if ($trimmed === '' || $trimmed === '==') {
+            continue;
+        }
+
+        if (preg_match('/^(?:==\s+)?(' . $timestampPattern . ')\s+START\b.*$/i', $trimmed, $matches) === 1) {
+            if ($inBlock) {
+                $pushBlock($currentBlock);
+            }
+            $currentBlock = [
+                'start_time' => trim($matches[1]),
+                'content' => [],
+            ];
+            $inBlock = true;
+            continue;
+        }
+
+        if (preg_match('/^(?:==\s+)?(' . $timestampPattern . ')\s+END\b.*$/i', $trimmed, $matches) === 1) {
+            if ($inBlock && is_array($currentBlock)) {
+                $currentBlock['end_time'] = trim($matches[1]);
+                $pushBlock($currentBlock);
+            }
+            $currentBlock = null;
+            $inBlock = false;
+            continue;
+        }
+
+        if ($inBlock && is_array($currentBlock)) {
+            $currentBlock['content'][] = $line;
+        }
+    }
+
+    if ($inBlock) {
+        $pushBlock($currentBlock);
+    }
+
+    usort($blocks, static function (array $a, array $b): int {
+        $aTime = strtotime(strval($a['start_time'] ?? '')) ?: 0;
+        $bTime = strtotime(strval($b['start_time'] ?? '')) ?: 0;
+        return $bTime <=> $aTime;
+    });
+
+    return $blocks;
+}
+
+// Renders one log card (filters, entries and its expand modal) for a fixed source.
+function renderLogSection(array $source): void
+{
+    $id = sanitizeId(strval($source['id'] ?? 'log'));
+    $title = strval($source['title'] ?? 'Log');
+    $candidates = array_values(array_filter(array_map('strval', $source['candidates'] ?? []), static fn($item) => $item !== ''));
+    $specialMode = strtolower(trim(strval($source['special'] ?? '')));
+    $isLlmContextMode = $specialMode === 'llm_context';
+    $isLlmOutputMode = $specialMode === 'llm_output';
+    $isSpecialMode = $isLlmContextMode || $isLlmOutputMode;
+    $isLlmContextFastMode = $isLlmContextMode && str_ends_with($id, 'llm_context_fast');
+    $rawMode = !$isSpecialMode && !empty($source['raw']);
+
+    $resolvedPath = '';
+    foreach ($candidates as $candidate) {
+        if (is_file($candidate)) {
+            $resolvedPath = $candidate;
+            break;
+        }
+    }
+    $displayPath = $resolvedPath !== '' ? $resolvedPath : ($candidates[0] ?? '');
+    $exists = $resolvedPath !== '';
+    $readable = $exists && is_readable($resolvedPath);
+    $fileSize = $exists ? intval(@filesize($resolvedPath)) : 0;
+    $rawLines = [];
+    $entries = [];
+    $contextBlocks = [];
+    $outputBlocks = [];
+
+    if ($exists && $readable) {
+        $rawLines = tailFile($resolvedPath, 6000);
+        if ($isLlmContextMode) {
+            $contextBlocks = parseLlmContextBlocks($rawLines);
+        } elseif ($isLlmOutputMode) {
+            $outputBlocks = parseLlmOutputBlocks($rawLines);
+        } elseif (!$rawMode) {
+            $entries = parseStructuredLogEntries($rawLines);
+        }
+
+        if (!$isSpecialMode) {
+            if ($rawMode) {
+                $rawLines = array_reverse($rawLines);
             } else {
-                Logger::warn("Failed to add file to zip: " . $file);
+                $entries = array_reverse($entries);
+            }
+        }
+    }
+
+    echo '<section class="log-section">';
+    echo '<div class="section-header">';
+    echo '<h2>' . h($title) . '</h2>';
+    echo '<button class="expand-button" type="button" data-source="' . h($id) . '_container" data-modal="' . h($id) . '_modal" title="Expand">';
+    echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
+    echo '</button>';
+    echo '</div>';
+    echo '<div class="source-meta">Source: <code>' . h($displayPath !== '' ? $displayPath : 'Path unresolved') . '</code></div>';
+    echo '<div class="search-container">';
+    echo '<input class="search-input" type="text" placeholder="Search in ' . h($title) . '..." data-target="' . h($id) . '_container">';
+    echo '</div>';
+
+    if ($isSpecialMode) {
+        echo '<div class="llm-section-controls">';
+        echo '<button class="filter-btn llm-section-btn" type="button" data-target="' . h($id) . '_container" data-details-action="open">Open all</button>';
+        echo '<button class="filter-btn llm-section-btn" type="button" data-target="' . h($id) . '_container" data-details-action="close">Collapse all</button>';
+        echo '</div>';
+    }
+
+    if (!$rawMode && !$isSpecialMode) {
+        echo '<div class="log-filter-container" id="' . h($id) . '_filters">';
+        echo '<div class="filter-header">Filter by Level:</div>';
+        echo '<div class="filter-controls">';
+        echo '<button class="filter-btn filter-btn-sm" type="button" data-action="all" data-container="' . h($id) . '">All</button>';
+        echo '<button class="filter-btn filter-btn-sm" type="button" data-action="none" data-container="' . h($id) . '">None</button>';
+        echo '</div>';
+        foreach (['error', 'warn', 'info', 'debug', 'trace'] as $level) {
+            $checked = in_array($level, ['error', 'warn'], true) ? 'checked' : '';
+            echo '<label class="filter-checkbox">';
+            echo '<input type="checkbox" class="level-filter" data-container="' . h($id) . '" data-level="' . h($level) . '" ' . $checked . '>';
+            echo '<span class="filter-badge ' . h($level) . '-badge">' . strtoupper($level) . ' <span class="level-count" id="' . h($id . '_' . $level . '_count') . '">0</span></span>';
+            echo '</label>';
+        }
+        echo '</div>';
+    }
+
+    echo '<div class="log-container" id="' . h($id) . '_container" data-level-filter="' . (($rawMode || $isSpecialMode) ? '0' : '1') . '">';
+    if (!$exists) {
+        echo '<div class="info-message">Log file does not exist yet.';
+        if (count($candidates) > 0) {
+            echo '<div class="checked-paths">';
+            echo '<span>Checked paths:</span>';
+            foreach ($candidates as $path) {
+                echo '<code>' . h($path) . '</code>';
+            }
+            echo '</div>';
+        }
+        echo '</div>';
+    } elseif (!$readable) {
+        echo '<div class="error-message">Log file is not readable: <code>' . h($resolvedPath) . '</code></div>';
+    } elseif (($isLlmContextMode ? count($contextBlocks) : ($isLlmOutputMode ? count($outputBlocks) : ($rawMode ? count($rawLines) : count($entries)))) === 0) {
+        echo '<div class="info-message">Log is empty (' . h(strval($fileSize)) . ' bytes).</div>';
+    } else {
+        if ($isLlmContextMode) {
+            foreach ($contextBlocks as $block) {
+                $timestamp = trim(strval($block['timestamp'] ?? ''));
+                $content = trim(strval($block['content'] ?? ''));
+                $npcName = trim(strval($block['npc_name'] ?? '')) ?: 'Unknown NPC';
+                if ($content === '') {
+                    continue;
+                }
+
+                echo '<details class="log-entry llm-block llm-collapsible">';
+                echo '<summary class="llm-summary">';
+                echo '<div class="llm-summary-main' . ($isLlmContextFastMode ? ' llm-summary-main-time-only' : '') . '">';
+                if ($isLlmContextFastMode) {
+                    echo '<div class="llm-summary-title llm-summary-title-time">' . buildLlmSummaryTimeRangeHtml($timestamp) . '</div>';
+                } else {
+                    echo '<div class="llm-summary-title">' . h($npcName) . '</div>';
+                    echo '<div class="llm-summary-subtitle">' . buildLlmSummaryTimeRangeHtml($timestamp) . '</div>';
+                }
+                echo '</div>';
+                echo '<span class="llm-summary-chevron" aria-hidden="true"></span>';
+                echo '</summary>';
+                echo '<div class="llm-block-body">';
+                echo '<div class="llm-block-tools">';
+                echo '<button type="button" class="copy-llm-btn" title="Copy to clipboard" aria-label="Copy log block">';
+                echo '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.5 1A1.5 1.5 0 0 0 1 2.5v8A1.5 1.5 0 0 0 2.5 12H3V2.5A1.5 1.5 0 0 1 4.5 1h-2z"/><path d="M4.5 2A1.5 1.5 0 0 0 3 3.5v10A1.5 1.5 0 0 0 4.5 15h8a1.5 1.5 0 0 0 1.5-1.5v-10A1.5 1.5 0 0 0 12.5 2h-8zm0 1h8a.5.5 0 0 1 .5.5v10a.5.5 0 0 1-.5.5h-8a.5.5 0 0 1-.5-.5v-10a.5.5 0 0 1 .5-.5z"/></svg>';
+                echo '</button>';
+                echo '</div>';
+                echo '<div class="log-message"><pre class="llm-content llm-copy-content">' . h($content) . '</pre></div>';
+                echo '</div>';
+                echo '</details>';
+            }
+        } elseif ($isLlmOutputMode) {
+            foreach ($outputBlocks as $block) {
+                $startTime = trim(strval($block['start_time'] ?? ''));
+                $endTime = trim(strval($block['end_time'] ?? ''));
+                $contentLines = $block['content'] ?? [];
+                $npcName = trim(strval($block['npc_name'] ?? '')) ?: 'Unknown NPC';
+                if (!is_array($contentLines) || count($contentLines) === 0) {
+                    continue;
+                }
+                $content = trim(implode("\n", array_map('strval', $contentLines)), "\r\n");
+                if ($content === '') {
+                    continue;
+                }
+
+                echo '<details class="log-entry llm-block llm-output-block llm-collapsible">';
+                echo '<summary class="llm-summary">';
+                echo '<div class="llm-summary-main">';
+                echo '<div class="llm-summary-title">' . h($npcName) . '</div>';
+                echo '<div class="llm-summary-subtitle">' . buildLlmSummaryTimeRangeHtml($startTime, $endTime) . '</div>';
+                echo '</div>';
+                echo '<span class="llm-summary-chevron" aria-hidden="true"></span>';
+                echo '</summary>';
+                echo '<div class="llm-block-body">';
+                echo '<div class="llm-block-tools">';
+                echo '<button type="button" class="copy-llm-btn" title="Copy to clipboard" aria-label="Copy log block">';
+                echo '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.5 1A1.5 1.5 0 0 0 1 2.5v8A1.5 1.5 0 0 0 2.5 12H3V2.5A1.5 1.5 0 0 1 4.5 1h-2z"/><path d="M4.5 2A1.5 1.5 0 0 0 3 3.5v10A1.5 1.5 0 0 0 4.5 15h8a1.5 1.5 0 0 0 1.5-1.5v-10A1.5 1.5 0 0 0 12.5 2h-8zm0 1h8a.5.5 0 0 1 .5.5v10a.5.5 0 0 1-.5.5h-8a.5.5 0 0 1-.5-.5v-10a.5.5 0 0 1 .5-.5z"/></svg>';
+                echo '</button>';
+                echo '</div>';
+                echo '<div class="log-message llm-output-message">';
+                foreach ($contentLines as $line) {
+                    $lineText = trim(strval($line));
+                    if ($lineText === '') {
+                        continue;
+                    }
+                    echo '<div class="llm-output-line llm-copy-content">' . h($lineText) . '</div>';
+                }
+                echo '</div>';
+                echo '</div>';
+                echo '</details>';
+            }
+        } elseif ($rawMode) {
+            foreach ($rawLines as $line) {
+                $text = strval($line);
+                if ($text === '') {
+                    $text = ' ';
+                }
+                echo '<div class="log-entry raw-entry">';
+                echo '<div class="log-message raw-line">' . h($text) . '</div>';
+                echo '</div>';
             }
         } else {
-            Logger::warn("File not readable: " . $file);
+            foreach ($entries as $entry) {
+                $timestamp = trim(strval($entry['timestamp'] ?? ''));
+                $level = trim(strval($entry['level'] ?? ''));
+                $message = strval($entry['message'] ?? '');
+
+                $classes = 'log-entry';
+                $levelAttr = '';
+                if ($level !== '') {
+                    $classes .= ' ' . $level . '-level';
+                    $levelAttr = ' data-level="' . h($level) . '"';
+                }
+
+                echo '<div class="' . h($classes) . '"' . $levelAttr . '>';
+                if ($timestamp !== '') {
+                    $iso = timestampToIso8601($timestamp);
+                    if ($iso !== null) {
+                        echo '<div class="timestamp" data-utc="' . h($iso) . '" data-timezone-label="UTC">' . h($timestamp) . ' UTC</div>';
+                    } else {
+                        echo '<div class="timestamp">' . h($timestamp) . '</div>';
+                    }
+                }
+                if ($level !== '') {
+                    echo '<div class="log-level">' . h(strtoupper($level)) . '</div>';
+                }
+                echo '<div class="log-message">' . h($message) . '</div>';
+                echo '</div>';
+            }
         }
     }
+    echo '</div>';
+    echo '</section>';
 
-    $zip->close();
-
-    // Check if we actually added any files
-    if ($addedFiles === 0) {
-        Logger::warn("No files were added to the zip");
-        if (file_exists($zipPath)) {
-            unlink($zipPath);
-        }
-        return false;
-    }
-
-    // Verify the zip file exists and is readable
-    if (!file_exists($zipPath) || !is_readable($zipPath)) {
-        Logger::error("Created zip file is not accessible");
-        return false;
-    }
-
-    // Ensure no output buffering or compression corrupts the binary download
-    @set_time_limit(0);
-    if (function_exists('ini_get') && ini_get('zlib.output_compression')) {
-        @ini_set('zlib.output_compression', 'Off');
-    }
-    if (function_exists('apache_setenv')) {
-        @apache_setenv('no-gzip', '1');
-    }
-    while (ob_get_level() > 0) {
-        @ob_end_clean();
-    }
-
-    // Send the file to the browser with robust headers
-    header('Content-Description: File Transfer');
-    header('Content-Type: application/zip');
-    header('Content-Disposition: attachment; filename="' . $zipName . '"');
-    header('Content-Transfer-Encoding: binary');
-    header('Content-Length: ' . filesize($zipPath));
-    header('Cache-Control: no-store, no-cache, must-revalidate');
-    header('Pragma: no-cache');
-    header('Expires: 0');
-
-    // Stream file in chunks to handle large files
-    if ($fp = fopen($zipPath, 'rb')) {
-        while (!feof($fp)) {
-            $buffer = fread($fp, 8192);
-            if ($buffer === false) { break; }
-            echo $buffer;
-        }
-        fclose($fp);
-        // Ensure output is sent immediately
-        if (function_exists('fastcgi_finish_request')) {
-            @fastcgi_finish_request();
-        } else {
-            @flush();
-        }
-        @unlink($zipPath); // Delete the temporary zip file
-        return true;
-    }
-
-    return false;
+    echo '<div id="' . h($id) . '_modal" class="log-modal">';
+    echo '<div class="log-modal-content">';
+    echo '<div class="log-modal-header">';
+    echo '<h2 class="log-modal-title">' . h($title) . '</h2>';
+    echo '<button class="close-modal" type="button" data-close-modal="' . h($id) . '_modal">&times;</button>';
+    echo '</div>';
+    echo '<div class="modal-search-container">';
+    echo '<input type="text" class="modal-search-input" placeholder="Search in ' . h($title) . '..." data-target="' . h($id) . '_modal_content">';
+    echo '</div>';
+    echo '<div class="log-modal-body"><div id="' . h($id) . '_modal_content"></div></div>';
+    echo '</div>';
+    echo '</div>';
 }
 
-// Handle download request with error handling
-if (isset($_GET['download_logs'])) {
-    if (!createLogsZip()) {
-        header('HTTP/1.1 500 Internal Server Error');
-        echo "Failed to create zip file. Please check the server logs for details.";
+
+$serverLogDir = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'log' . DIRECTORY_SEPARATOR;
+$serverLogPaths = static fn(string ...$filenames): array => array_map(
+    static fn(string $filename): string => $serverLogDir . $filename,
+    $filenames
+);
+
+$chimLogSources = [
+    [
+        'id' => 'chim_apache_error',
+        'title' => 'Apache Logs (apache_error.log)',
+        'candidates' => $serverLogPaths('apache_error.log'),
+    ],
+    [
+        'id' => 'chim_core',
+        'title' => 'CHIM Log (chim.log)',
+        'candidates' => $serverLogPaths('chim.log'),
+    ],
+    [
+        'id' => 'chim_llm_output',
+        'title' => 'LLM Output (output_from_llm.log)',
+        'special' => 'llm_output',
+        'candidates' => $serverLogPaths('output_from_llm.log'),
+    ],
+    [
+        'id' => 'chim_llm_context',
+        'title' => 'LLM Context (context_sent_to_llm.log)',
+        'special' => 'llm_context',
+        'candidates' => $serverLogPaths('context_sent_to_llm.log'),
+    ],
+    [
+        'id' => 'chim_llm_context_fast',
+        'title' => 'LLM Context Fast (context_sent_to_llm_fast.log)',
+        'special' => 'llm_context',
+        'candidates' => $serverLogPaths('context_sent_to_llm_fast.log'),
+    ],
+    [
+        'id' => 'chim_plugin_output',
+        'title' => 'Plugin Output (output_to_plugin.log)',
+        'candidates' => $serverLogPaths('output_to_plugin.log', 'ouput_to_plugin.log'),
+    ],
+    [
+        'id' => 'chim_stt',
+        'title' => 'Speech-to-Text Log (stt.log)',
+        'candidates' => $serverLogPaths('stt.log'),
+    ],
+    [
+        'id' => 'chim_monitor',
+        'title' => 'Monitor Log (monitor.log)',
+        'raw' => true,
+        'candidates' => $serverLogPaths('monitor.log'),
+    ],
+    [
+        'id' => 'chim_vision',
+        'title' => 'Vision Log (vision.log)',
+        'candidates' => $serverLogPaths('vision.log'),
+    ],
+    [
+        'id' => 'chim_service',
+        'title' => 'Service Log (service.log)',
+        'raw' => true,
+        'candidates' => $serverLogPaths('service.log'),
+    ],
+    [
+        'id' => 'chim_debugstream',
+        'title' => 'Debug Stream Log (debugStream.log)',
+        'candidates' => $serverLogPaths('debugStream.log', 'debugstream.log'),
+    ],
+];
+
+// Lazy loader: the page shell renders first, then fetches the log cards from here.
+$requestedLogPanel = strtolower(trim(strval($_GET['log_panel'] ?? '')));
+if ($requestedLogPanel !== '') {
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+
+    if (strtoupper(strval($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'GET') {
+        http_response_code(405);
+        echo '<div class="error-message" role="alert">Method not allowed.</div>';
+        exit;
+    }
+
+    if ($requestedLogPanel !== 'chim') {
+        http_response_code(400);
+        echo '<div class="error-message" role="alert">Unknown log panel.</div>';
+        exit;
+    }
+
+    foreach ($chimLogSources as $source) {
+        renderLogSection($source);
     }
     exit;
 }
-?>
-<!DOCTYPE html>
-<html>
-<head>
-    <title><?php echo $TITLE; ?></title>
-    <link rel="icon" type="image/x-icon" href="../images/favicon.ico">
-    <link rel="stylesheet" href="../css/main.css">
-    <style>
-        /* Font declaration */
-        @font-face {
-            font-family: 'MagicCards';
-            src: url('../css/font/MagicCardsNormal.ttf') format('truetype');
-            font-weight: normal;
-            font-style: normal;
-        }
-        
-        /* Override main container styles */
-        main {
-            padding-top: <?php echo $isEmbedded? '20' : '160'; ?>px;
-            padding-bottom: 40px;
-            padding-left: 10px;
-            padding-right: 10px;
-            width: 100%;
-            box-sizing: border-box;
-            overflow-x: hidden;
-        }
-        
-        /* Override footer styles */
-        footer { display: <?php echo $isEmbedded? 'none' : 'block'; ?>; }
 
-        /* Updated color scheme for modern dark theme */
-        body {
-            background-color: #1e1e1e;
-            color: #d4d4d4;
-        }
-
-        h1 {
-            color: rgb(242, 124, 17);
-            font-family: 'MagicCards', serif;
-            word-spacing: 8px;
-            font-size: 2.0em;
-            font-weight: normal;
-            letter-spacing: 0.5px;
-        }
-        
-        h2 {
-            color: rgb(242, 124, 17);
-            font-family: 'Futura CondensedLight', Arial, sans-serif;
-            font-size: 1.2em;
-        }
-
-        .grid-container {
-            display: grid;
-            gap: 20px;
-            width: 100%;
-            margin: 0 auto;
-            box-sizing: border-box;
-            grid-template-columns: repeat(2, 1fr);
-        }
-
-        .logs-kagrenac-layout {
-            display: grid;
-            grid-template-columns: 2fr 1fr;
-            gap: 16px;
-            align-items: start;
-        }
-
-        .logs-column {
-            min-width: 0;
-        }
-
-        .kagrenac-panel {
-            position: sticky;
-            top: 86px;
-            align-self: start;
-            background: linear-gradient(135deg, rgba(42, 42, 42, 0.95), rgba(34, 34, 34, 0.98));
-            border: 1px solid #3a3a3a;
-            border-radius: 10px;
-            min-height: 300px;
-            height: calc(100vh - 110px);
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-        }
-
-        .kagrenac-header {
-            padding: 12px 14px;
-            border-bottom: 1px solid #3a3a3a;
-            background: rgba(30, 30, 30, 0.85);
-        }
-
-        .kagrenac-header-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 10px;
-        }
-
-        .kagrenac-header h2 {
-            margin: 0 0 6px 0;
-            padding: 0;
-            border: 0;
-            font-size: 1.1em;
-        }
-
-        .kagrenac-subtitle {
-            color: #c8c8c8;
-            font-size: 12px;
-        }
-
-        .kagrenac-toggle-settings {
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            background: rgba(20, 20, 20, 0.85);
-            color: #ddd;
-            font-size: 11px;
-            line-height: 1;
-            padding: 6px 8px;
-            cursor: pointer;
-        }
-
-        .kagrenac-toggle-settings:hover {
-            border-color: rgba(242, 124, 17, 0.5);
-            color: rgb(242, 124, 17);
-        }
-
-        .kagrenac-settings {
-            padding: 10px 14px;
-            border-bottom: 1px solid #3a3a3a;
-            display: grid;
-            gap: 8px;
-            background: rgba(30, 30, 30, 0.6);
-        }
-
-        .kagrenac-settings.hidden {
-            display: none;
-        }
-
-        .kagrenac-settings label {
-            color: #d4d4d4;
-            font-size: 12px;
-            display: block;
-            margin-bottom: 4px;
-        }
-
-        .kagrenac-settings input,
-        .kagrenac-settings select,
-        .kagrenac-settings textarea {
-            width: 100%;
-            padding: 7px 9px;
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            background: rgba(26, 26, 26, 0.8);
-            color: #d4d4d4;
-            font-size: 12px;
-            box-sizing: border-box;
-        }
-
-        .kagrenac-settings textarea {
-            min-height: 64px;
-            resize: vertical;
-        }
-
-        .kagrenac-settings .settings-actions {
-            display: flex;
-            gap: 8px;
-        }
-
-        .kagrenac-settings .settings-btn {
-            border: 1px solid #3a3a3a;
-            background: linear-gradient(135deg, rgba(42, 42, 42, 0.95), rgba(34, 34, 34, 0.98));
-            color: #f8f9fa;
-            border-radius: 6px;
-            padding: 7px 10px;
-            font-size: 12px;
-            cursor: pointer;
-        }
-
-        .kagrenac-settings .settings-btn:hover {
-            border-color: rgba(242, 124, 17, 0.5);
-            color: rgb(242, 124, 17);
-        }
-
-        .kagrenac-chat {
-            flex: 1;
-            display: flex;
-            flex-direction: column;
-            min-height: 0;
-        }
-
-        .kagrenac-chat-history {
-            flex: 1;
-            overflow-y: auto;
-            padding: 12px;
-            background: radial-gradient(circle at top left, rgba(40, 40, 40, 0.35), rgba(20, 20, 20, 0.9));
-        }
-
-        .kag-msg-row {
-            display: flex;
-            margin-bottom: 10px;
-            align-items: flex-end;
-            gap: 8px;
-        }
-
-        .kag-msg-row.user {
-            justify-content: flex-end;
-        }
-
-        .kag-msg-row.assistant,
-        .kag-msg-row.error {
-            justify-content: flex-start;
-        }
-
-        .kag-avatar {
-            width: 30px;
-            height: 30px;
-            border-radius: 50%;
-            object-fit: cover;
-            border: 1px solid rgba(242, 124, 17, 0.65);
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-            background: rgba(35, 35, 35, 0.9);
-            flex: 0 0 30px;
-        }
-
-        .kag-msg {
-            padding: 8px 10px;
-            border-radius: 10px;
-            font-size: 12px;
-            line-height: 1.45;
-            white-space: pre-wrap;
-            word-break: break-word;
-            max-width: 88%;
-            border: 1px solid rgba(242, 124, 17, 0.35);
-            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-        }
-
-        .kag-msg.user {
-            background: linear-gradient(135deg, rgba(66, 66, 155, 0.55), rgba(42, 42, 120, 0.65));
-            border-color: rgba(110, 110, 190, 0.45);
-        }
-
-        .kag-msg.assistant {
-            background: linear-gradient(135deg, rgba(242, 124, 17, 0.5), rgba(184, 92, 13, 0.55));
-            border-color: rgba(242, 124, 17, 0.65);
-            color: #fff4e8;
-        }
-
-        .kag-msg.error {
-            background: linear-gradient(135deg, rgba(145, 40, 40, 0.5), rgba(95, 20, 20, 0.6));
-            border-color: rgba(190, 70, 70, 0.5);
-            color: #ffd0d0;
-        }
-
-        .kag-msg-meta {
-            margin-top: 4px;
-            font-size: 10px;
-            color: #a0a0a0;
-            text-align: right;
-            opacity: 0.9;
-        }
-
-        .kag-msg-row.thinking .kag-msg {
-            background: linear-gradient(135deg, rgba(58, 58, 58, 0.85), rgba(42, 42, 42, 0.9));
-            border-style: dashed;
-            color: #dddddd;
-        }
-
-        .kag-typing-dots {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            margin-left: 6px;
-            vertical-align: middle;
-        }
-
-        .kag-typing-dots span {
-            width: 4px;
-            height: 4px;
-            border-radius: 50%;
-            background: rgba(242, 124, 17, 0.95);
-            animation: kagDotsPulse 1s infinite ease-in-out;
-        }
-
-        .kag-typing-dots span:nth-child(2) { animation-delay: 0.15s; }
-        .kag-typing-dots span:nth-child(3) { animation-delay: 0.3s; }
-
-        @keyframes kagDotsPulse {
-            0%, 80%, 100% { transform: scale(0.7); opacity: 0.6; }
-            40% { transform: scale(1); opacity: 1; }
-        }
-
-        .kagrenac-chat-input {
-            border-top: 1px solid #3a3a3a;
-            padding: 10px;
-            display: grid;
-            gap: 8px;
-            background: rgba(34, 34, 34, 0.95);
-        }
-
-        .kagrenac-chat-input textarea {
-            width: 100%;
-            min-height: 58px;
-            max-height: 150px;
-            padding: 8px 10px;
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            background: rgba(26, 26, 26, 0.8);
-            color: #d4d4d4;
-            font-size: 12px;
-            resize: vertical;
-            box-sizing: border-box;
-        }
-
-        .kag-processing-hint {
-            display: none;
-            align-items: center;
-            gap: 8px;
-            color: #bfbfbf;
-            font-size: 11px;
-        }
-
-        .kag-processing-hint.active {
-            display: inline-flex;
-        }
-
-        .kag-processing-spinner {
-            width: 12px;
-            height: 12px;
-            border: 2px solid #555;
-            border-top-color: rgba(242, 124, 17, 0.95);
-            border-radius: 50%;
-            animation: kagSpin 0.8s linear infinite;
-        }
-
-        @keyframes kagSpin {
-            to { transform: rotate(360deg); }
-        }
-
-        .kagrenac-send {
-            justify-self: end;
-            border: 1px solid #3a3a3a;
-            background: linear-gradient(135deg, rgba(42, 42, 42, 0.95), rgba(34, 34, 34, 0.98));
-            color: #f8f9fa;
-            border-radius: 6px;
-            padding: 7px 12px;
-            font-size: 12px;
-            cursor: pointer;
-        }
-
-        .kagrenac-send:hover:not(:disabled) {
-            border-color: rgba(242, 124, 17, 0.5);
-            color: rgb(242, 124, 17);
-        }
-
-        .kagrenac-send:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-        }
-
-        .log-section {
-            background: linear-gradient(135deg, rgba(42, 42, 42, 0.95), rgba(34, 34, 34, 0.98));
-            border: 1px solid #3a3a3a;
-            border-radius: 10px;
-            padding: 15px;
-            display: flex;
-            flex-direction: column;
-            min-width: 0;
-            position: relative;
-            min-height: 300px;
-            min-width: 300px;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15), inset 0 1px rgba(255, 255, 255, 0.03);
-            transition: border-color 0.3s ease, box-shadow 0.3s ease;
-        }
-        
-        .log-section:hover {
-            border-color: rgba(242, 124, 17, 0.3);
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25), inset 0 1px rgba(255, 255, 255, 0.05);
-        }
-
-        .log-section::after {
-            content: none;
-        }
-
-        h2 {
-            margin-top: 0;
-            padding-bottom: 10px;
-            border-bottom: 2px solid rgba(242, 124, 17, 0.3);
-            font-size: 1.2em;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .log-container {
-            background: rgba(26, 26, 26, 0.8);
-            border: 1px solid #3a3a3a;
-            overflow-y: auto;
-            overflow-x: hidden;
-            color: #d4d4d4;
-            font-size: 13px;
-            padding: 10px;
-            border-radius: 6px;
-            height: 600px;
-            max-height: 600px;
-            width: 100%;
-            box-sizing: border-box;
-            text-align: left;
-        }
-
-        .log-entry {
-            background-color: #252526;
-            border-left: none;
-            margin-bottom: 8px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            padding: 6px 10px;
-            border-radius: 4px;
-            font-family: monospace;
-            text-align: left;
-        }
-
-        .timestamp {
-            color: #888;
-            white-space: nowrap;
-        }
-
-        .log-level {
-            padding: 2px 6px;
-            border-radius: 3px;
-            font-weight: bold;
-            text-transform: uppercase;
-            font-size: 0.85em;
-            min-width: 50px;
-            text-align: center;
-        }
-
-        .log-message {
-            flex: 1;
-            word-break: break-word;
-        }
-
-        .error-level {
-            border-left: 4px solid #dc3545;
-        }
-        .error-level .log-level {
-            background-color: #dc3545;
-            color: white;
-        }
-
-        .warn-level {
-            border-left: 4px solid #ffc107;
-        }
-        .warn-level .log-level {
-            background-color: #ffc107;
-            color: black;
-        }
-
-        .info-level {
-            border-left: 4px solid #17a2b8;
-        }
-        .info-level .log-level {
-            background-color: #17a2b8;
-            color: white;
-        }
-
-        .debug-level {
-            border-left: 4px solid #6c757d;
-        }
-        .debug-level .log-level {
-            background-color: #6c757d;
-            color: white;
-        }
-
-        .trace-level {
-            border-left: 4px solid #9370DB;
-        }
-        .trace-level .log-level {
-            background-color: #9370DB;
-            color: white;
-        }
-
-        .trace-level {
-            border-left: 4px solid #28a745;
-        }
-        .trace-level .log-level {
-            background-color: #28a745;
-            color: white;
-        }
-
-        @media (max-width: 1200px) {
-            .logs-kagrenac-layout {
-                grid-template-columns: 1fr;
-            }
-            .kagrenac-panel {
-                position: static;
-                height: auto;
-                max-height: none;
-            }
-        }
-
-        @media (max-width: 1200px) {
-            .grid-container {
-                grid-template-columns: repeat(2, 1fr);
-            }
-        }
-
-        @media (max-width: 768px) {
-            .grid-container {
-                grid-template-columns: 1fr;
-            }
-        }
-
-        /* Loading overlay styles */
-        .loading-overlay {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(0, 0, 0, 0.7);
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            z-index: 1000;
-        }
-
-        .loading-content {
-            background-color: #2a2a2a;
-            padding: 20px 40px;
-            border-radius: 8px;
-            border: 1px solid #444;
-            text-align: center;
-        }
-
-        .loading-spinner {
-            border: 4px solid #444;
-            border-top: 4px solid #17a2b8;
-            border-radius: 50%;
-            width: 40px;
-            height: 40px;
-            animation: spin 1s linear infinite;
-            margin: 0 auto 15px auto;
-        }
-
-        @keyframes spin {
-            0% { transform: rotate(0deg); }
-            100% { transform: rotate(360deg); }
-        }
-
-        .loading-text {
-            color: #f8f9fa;
-            font-size: 16px;
-            margin: 0;
-        }
-
-        /* Hide content initially */
-        .grid-container {
-            opacity: 0;
-            transition: opacity 0.3s ease;
-        }
-
-        .grid-container.loaded {
-            opacity: 1;
-        }
-
-        /* Refresh button styles */
-        .refresh-button {
-            display: inline-flex;
-            align-items: center;
-            background: linear-gradient(135deg, rgba(42, 42, 42, 0.95), rgba(34, 34, 34, 0.98));
-            color: white;
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            padding: 8px 16px;
-            margin-left: 15px;
-            cursor: pointer;
-            font-size: 14px;
-            transition: all 0.3s ease;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2), inset 0 1px rgba(255, 255, 255, 0.05);
-        }
-
-        .refresh-button:hover {
-            border-color: rgba(242, 124, 17, 0.5);
-            color: rgb(242, 124, 17);
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3), inset 0 1px rgba(255, 255, 255, 0.1);
-        }
-
-        .refresh-button svg {
-            margin-right: 8px;
-        }
-
-        .refresh-button.refreshing {
-            opacity: 0.7;
-            cursor: not-allowed;
-        }
-
-        /* Title container for flex layout */
-        .title-container {
-            display: flex;
-            align-items: center;
-        }
-
-        /* Search bar styles */
-        .search-container {
-            margin: 10px 0;
-            display: flex;
-            gap: 10px;
-            align-items: center;
-        }
-
-        /* Compact per-panel header layout: title + search on one line */
-        .section-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 10px;
-            flex-wrap: nowrap;
-            margin-bottom: 6px;
-        }
-
-        .section-header h2 {
-            margin: 0;
-            flex: 1;
-            min-width: 0;
-        }
-
-        .section-header .search-container {
-            margin: 0;
-            flex: 0 0 clamp(260px, 42%, 520px);
-            min-width: 220px;
-            justify-content: flex-end;
-        }
-
-        .section-header .search-input {
-            width: 100%;
-        }
-
-        /* Log Filter Styles */
-        .log-filter-container {
-            background: #2a2a2a;
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            padding: 12px 15px;
-            margin: 10px 0;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 15px;
-        }
-
-        .filter-header {
-            font-weight: 600;
-            color: #fff;
-            font-size: 14px;
-            margin-right: 5px;
-        }
-
-        .filter-controls {
-            display: flex;
-            gap: 8px;
-        }
-
-        .filter-btn-sm {
-            padding: 4px 12px;
-            font-size: 12px;
-            background: #3a3a3a;
-            border: 1px solid #4a4a4a;
-            color: #fff;
-            border-radius: 4px;
-            cursor: pointer;
-            transition: all 0.2s;
-        }
-
-        .filter-btn-sm:hover {
-            background: #4a4a4a;
-            border-color: #5a5a5a;
-        }
-
-        .filter-checkboxes {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 12px;
-            align-items: center;
-        }
-
-        .filter-checkbox {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            cursor: pointer;
-            user-select: none;
-        }
-
-        .filter-checkbox input[type="checkbox"] {
-            cursor: pointer;
-            width: 16px;
-            height: 16px;
-        }
-
-        .filter-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 4px 10px;
-            border-radius: 4px;
-            font-size: 13px;
-            font-weight: 600;
-            transition: opacity 0.2s;
-        }
-
-        .filter-checkbox input[type="checkbox"]:not(:checked) + .filter-badge {
-            opacity: 0.4;
-        }
-
-        .level-count {
-            background: rgba(0, 0, 0, 0.3);
-            padding: 2px 6px;
-            border-radius: 3px;
-            font-size: 11px;
-            min-width: 20px;
-            text-align: center;
-        }
-
-        .error-badge {
-            background-color: #dc3545;
-            color: white;
-        }
-
-        .warn-badge {
-            background-color: #ffc107;
-            color: black;
-        }
-
-        .notice-badge {
-            background-color: #20c997;
-            color: white;
-        }
-
-        .info-badge {
-            background-color: #17a2b8;
-            color: white;
-        }
-
-        .debug-badge {
-            background-color: #6c757d;
-            color: white;
-        }
-
-        .trace-badge {
-            background-color: #9370DB;
-            color: white;
-        }
-
-        /* Hide filtered log entries */
-        .log-entry.hidden-by-filter,
-        .log-entry.hidden-by-search {
-            display: none !important;
-        }
-
-        .search-input {
-            flex: 1;
-            padding: 8px 12px;
-            border: 1px solid #3a3a3a;
-            border-radius: 6px;
-            background: rgba(26, 26, 26, 0.8);
-            color: #d4d4d4;
-            font-family: monospace;
-            font-size: 14px;
-            transition: border-color 0.3s ease, box-shadow 0.3s ease, background 0.3s ease;
-        }
-
-        .search-input:focus {
-            outline: none;
-            border-color: rgb(242, 124, 17);
-            box-shadow: 0 0 0 3px rgba(242, 124, 17, 0.1);
-            background: rgba(26, 26, 26, 0.95);
-        }
-
-        /* Inline toggle switch styles (smaller version) */
-        .toggle-switch-inline {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            cursor: pointer;
-            user-select: none;
-            white-space: nowrap;
-        }
-
-        .toggle-switch-inline input[type="checkbox"] {
-            position: relative;
-            width: 28px;
-            height: 14px;
-            appearance: none;
-            background-color: #444;
-            border-radius: 7px;
-            outline: none;
-            cursor: pointer;
-            transition: background-color 0.3s;
-        }
-
-        .toggle-switch-inline input[type="checkbox"]:checked {
-            background-color: rgb(242, 124, 17);
-        }
-
-        .toggle-switch-inline input[type="checkbox"]::before {
-            content: '';
-            position: absolute;
-            top: 1px;
-            left: 1px;
-            width: 12px;
-            height: 12px;
-            border-radius: 50%;
-            background-color: white;
-            transition: transform 0.3s;
-        }
-
-        .toggle-switch-inline input[type="checkbox"]:checked::before {
-            transform: translateX(14px);
-        }
-
-        .toggle-label-inline {
-            color: #d4d4d4;
-            font-size: 12px;
-        }
-
-        .regex-toggle {
-            display: flex;
-            align-items: center;
-            gap: 5px;
-            color: #f8f9fa;
-            font-size: 0.9em;
-        }
-
-        .regex-toggle input[type="checkbox"] {
-            margin: 0;
-        }
-
-        .no-results {
-            color: #888;
-            text-align: center;
-            padding: 20px;
-            font-style: italic;
-        }
-
-        mark.highlight {
-            background-color: rgba(255, 193, 7, 0.5);
-            color: inherit;
-            border-radius: 2px;
-            padding: 1px 2px;
-        }
-
-        /* Grid layout controls */
-        .grid-controls {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 15px;
-            align-items: center;
-        }
-
-        .grid-controls select {
-            padding: 8px;
-            border: 1px solid #444;
-            border-radius: 4px;
-            background-color: #1e1e1e;
-            color: #d4d4d4;
-            font-size: 14px;
-        }
-
-        /* Modal styles */
-        .modal {
-            display: none;
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(0, 0, 0, 0.8);
-            z-index: 1000;
-            overflow-y: auto;
-            padding-top: 160px;
-            padding-bottom: 40px;
-        }
-
-        .modal-content {
-            position: relative;
-            background-color: #252526;
-            margin: 0 auto;
-            padding: 20px;
-            width: 95%;
-            max-width: 1600px;
-            border-radius: 8px;
-            border: 1px solid #444;
-            max-height: calc(100vh - 200px);
-            display: flex;
-            flex-direction: column;
-        }
-
-        .modal-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 20px;
-            padding-bottom: 10px;
-            border-bottom: 1px solid #444;
-        }
-
-        .modal-title {
-            margin: 0;
-            font-size: 1.5em;
-            color: #ffffff;
-        }
-
-        .close-modal {
-            background: none;
-            border: none;
-            color: #f8f9fa;
-            font-size: 24px;
-            cursor: pointer;
-            padding: 0;
-            width: 30px;
-            height: 30px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            border-radius: 4px;
-        }
-
-        .close-modal:hover {
-            background-color: #444;
-        }
-
-        .modal-search-container {
-            margin: 0 0 15px 0;
-            padding: 10px;
-            background-color: #1e1e1e;
-            border-radius: 4px;
-            border: 1px solid #555555;
-        }
-
-        .modal-search-input {
-            width: 100%;
-            padding: 8px;
-            border: 1px solid #444;
-            border-radius: 4px;
-            background-color: #1e1e1e;
-            color: #d4d4d4;
-            font-family: monospace;
-            font-size: 14px;
-        }
-
-        .modal-search-input:focus {
-            outline: none;
-            border-color: #454545;
-        }
-
-        .modal-body {
-            background-color: #1e1e1e;
-            padding: 15px;
-            border-radius: 4px;
-            border: 1px solid #555555;
-            overflow-y: auto;
-            flex: 1;
-            min-height: 0;
-        }
-
-        .expand-button {
-            background: none;
-            border: none;
-            color: #17a2b8;
-            cursor: pointer;
-            padding: 4px 8px;
-            margin-left: 10px;
-            display: flex;
-            align-items: center;
-            border-radius: 4px;
-        }
-
-        .expand-button:hover {
-            background-color: #444;
-        }
-
-        .expand-button svg {
-            width: 16px;
-            height: 16px;
-            margin-right: 4px;
-        }
-
-        @media (max-width: 980px) {
-            .section-header {
-                flex-wrap: wrap;
-            }
-            .section-header .search-container {
-                flex-basis: 100%;
-                min-width: 100%;
-            }
-        }
-
-        .log-module {
-            color: #aaa;
-            padding: 2px 6px;
-            background-color: #333;
-            border-radius: 3px;
-            font-size: 0.85em;
-            white-space: nowrap;
-        }
-
-        /* Audit request table specific styles */
-        #requestErrorsContainer .log-entry {
-            flex-direction: column;
-            gap: 4px;
-        }
-
-        #requestErrorsContainer .timestamp {
-            color: #888;
-            font-size: 0.9em;
-        }
-
-        #requestErrorsContainer .error-message {
-            width: 100%;
-            word-break: break-word;
-            white-space: normal;
-            line-height: 1.4;
-        }
-
-        #requestErrorsContainer .error-message br {
-            margin-top: 4px;
-        }
-
-        .llm-block {
-            background-color: #252526;
-            border: 1px solid #333333;
-            margin-bottom: 12px;
-            padding: 10px;
-            text-align: left;
-            position: relative;
-        }
-
-        .llm-block .timestamp {
-            background-color: #1e1e1e;
-            border-color: #333333;
-            color: #808080;
-            font-size: 0.85em;
-            padding: 4px 0;
-            border-radius: 4px;
-            margin-bottom: 12px;
-            border: 1px solid #444;
-            text-align: center;
-            line-height: 1.2;
-            width: 100%;
-            display: block;
-        }
-
-        .time-label {
-            color: #808080;
-            font-weight: bold;
-        }
-
-        .time-separator {
-            color: #666;
-            margin: 0 4px;
-        }
-
-        .llm-content {
-            font-family: monospace;
-            white-space: pre-wrap;
-            margin: 5px 0;
-            text-align: left;
-            padding-left: 0;
-            font-size: 1em;
-            line-height: 1.4;
-        }
-
-        .llm-block .log-message {
-            margin-top: 8px;
-            text-align: left;
-            padding-left: 0;
-            border-top: 1px solid #444;
-            padding-top: 12px;
-        }
-
-        /* PHP array formatting styles */
-        .php-array {
-            background-color: #1e1e1e !important;
-            padding: 10px !important;
-            border-radius: 4px;
-            margin: 0 !important;
-            font-family: monospace;
-            font-size: 0.9em;
-            line-height: 1.4;
-            border: 1px solid #333333;
-        }
-
-        .php-array .html {
-            color: #d4d4d4 !important;
-            background-color: transparent !important;
-        }
-
-        /* More mellow syntax highlighting colors */
-        .php-array .default { color: #d4d4d4 !important; }
-        .php-array .keyword { color: #c586c0 !important; }
-        .php-array .string { color: #9cdcfe !important; }
-        .php-array .comment { color: #6a9955 !important; }
-        .php-array .number { color: #b5cea8 !important; }
-
-        .copy-llm-btn {
-            cursor: pointer;
-            margin-left: 10px;
-            font-size: 1.2em; /* Adjust size as needed */
-            display: inline-block;
-            vertical-align: middle;
-            user-select: none; /* Prevent text selection on click */
-        }
-
-        .copy-llm-btn:hover {
-            opacity: 0.7;
-        }
-
-        /* Apache log controls */
-        .apache-log-controls {
-            margin: 10px 0;
-            padding: 8px;
-            background-color: #1e1e1e;
-            border: 1px solid #444;
-            border-radius: 4px;
-        }
-
-        /* Toggle switch styles */
-        .toggle-switch {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            cursor: pointer;
-            user-select: none;
-        }
-
-        .toggle-switch input[type="checkbox"] {
-            position: relative;
-            width: 40px;
-            height: 20px;
-            appearance: none;
-            background-color: #444;
-            border-radius: 10px;
-            outline: none;
-            cursor: pointer;
-            transition: background-color 0.3s;
-        }
-
-        .toggle-switch input[type="checkbox"]:checked {
-            background-color: #17a2b8;
-        }
-
-        .toggle-switch input[type="checkbox"]::before {
-            content: '';
-            position: absolute;
-            top: 2px;
-            left: 2px;
-            width: 16px;
-            height: 16px;
-            border-radius: 50%;
-            background-color: white;
-            transition: transform 0.3s;
-        }
-
-        .toggle-switch input[type="checkbox"]:checked::before {
-            transform: translateX(20px);
-        }
-
-        .toggle-label {
-            color: #d4d4d4;
-            font-size: 14px;
-        }
-
-        /* Notice level styling */
-        .notice-level {
-            border-left: 4px solid #20c997;
-        }
-        .notice-level .log-level {
-            background-color: #20c997;
-            color: white;
-        }
-
-        main {
-            transition: margin-right 0.3s ease;
-        }
-    </style>
-</head>
-<body>
-<main>
-    <!-- Loading overlay -->
-    <div class="loading-overlay" id="loadingOverlay">
-        <div class="loading-content">
-            <div class="loading-spinner"></div>
-            <p class="loading-text">Loading logs...</p>
-        </div>
-    </div>
-
-<div class="indent5">
-    <div class="title-container">
-        <h1>🌲 CHIM Server Logs</h1>
-        <form method="post" style="margin-left: 10px; display:inline;">
-            <input type="hidden" name="action" value="toggle_auto_trim_logs">
-            <button class="refresh-button" type="submit" title="Toggle auto-trim logs on server startup (keeps last 10,000 lines)">
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="margin-right:6px;">
-                    <path d="M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3zm0-2a7 7 0 1 1 0 14A7 7 0 0 1 8 1z"/>
-                </svg>
-                Auto-trim: <?php echo $autoTrimEnabled ? 'On' : 'Off'; ?>
-            </button>
-        </form>
-        <button class="refresh-button" id="refreshLogs">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                <path d="M8 3a5 5 0 0 0-5 5H1l3.5 3.5L8 8H6a2 2 0 1 1 2 2v2a4 4 0 1 0-4-4H2a6 6 0 1 1 6 6v-2a4 4 0 0 0 0-8z"/>
-            </svg>
-            Refresh Logs
-        </button>
-        <button class="refresh-button" id="downloadLogs" style="margin-left: 10px;">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                <path d="M8 0a1 1 0 0 1 1 1v6h2.586l-2.293 2.293a1 1 0 0 1-1.414 0L5.586 7H8V1a1 1 0 0 1 1-1zM4 11h8a2 2 0 0 1 2 2v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1a2 2 0 0 1 2-2z"/>
-            </svg>
-            Download All Logs
-        </button>
-        <button class="refresh-button" id="timezoneToggle" style="margin-left: 10px;" title="Toggle between UTC and local browser time">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="margin-right:6px;">
-                <path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71V3.5z"/>
-                <path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16zm7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0z"/>
-            </svg>
-            Timezone: UTC
-        </button>
-    </div>
-    <div class="logs-kagrenac-layout">
-        <div class="logs-column">
-            <h2>Last 2000 lines from each log are displayed here. The full logs can be found in the /log folder of the CHIM server. <a href="/HerikaServer/log" target="_blank">View the log folder.</a></h2>
-            <div class="grid-container" id="logGrid">
-        <div class="log-section">
-            <?php
-            // Display Apache error log
-            readErrorLog($distroLogPath, "Apache Log (apache_error.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display CHIM log
-            readRegularLog($chimLogPath, "CHIM Log (chim.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display LLM output log
-            readLLMOutputLog($llmOutputPath, "LLM Output (output_from_llm.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display LLM context log
-            if (file_exists($llmContextPath) && is_readable($llmContextPath)) {
-                readLLMContextLog($llmContextPath, "LLM Context (context_sent_to_llm.log)");
-            } else {
-                echo '<p class="error-message">Log file not found or not readable at: ' . htmlspecialchars($llmContextPath) . '</p>';
-            }
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display LLM context fast log
-            if (file_exists($llmContextFastPath) && is_readable($llmContextFastPath)) {
-                readLLMContextLog($llmContextFastPath, "LLM Context Fast (context_sent_to_llm_fast.log)");
-            } else {
-                echo '<p class="error-message">Log file not found or not readable at: ' . htmlspecialchars($llmContextFastPath) . '</p>';
-            }
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display plugin output log
-            readRegularLog($pluginOutputPath, "Plugin Output (output_to_plugin.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display STT log
-            readRegularLog($sttLogPath, "Speech-to-Text Log (stt.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display Monitor log
-            readRegularLog($monitorLogPath, "Monitor Log (monitor.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display Vision log
-            readRegularLog($visionLogPath, "Vision Log (vision.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display Service log
-            readRegularLog($serviceLogPath, "Service Log (service.log)");
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display Request Errors from audit_request table
-            if ($conn) {
-                $result = pg_query($conn, "
-                    SELECT request, result, created_at
-                    FROM {$schema}.audit_request
-                    WHERE result != 'OK'
-                    ORDER BY created_at DESC
-                    LIMIT 100
-                ");
-
-                if ($result) {
-                    echo '<div class="section-header">';
-                    echo "<h2>Request Errors (audit_request Table)</h2>";
-                    echo '<button class="expand-button" onclick="openModal(\'requestErrorsModal\', \'requestErrorsContainer\')">';
-                    echo '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>';
-                    echo '</button>';
-                    echo '</div>';
-                    echo '<div class="search-container">';
-                    echo '<input type="text" class="search-input" placeholder="Search in Request Errors..." data-target="requestErrorsContainer">';
-                    echo '</div>';
-                    echo '<div class="log-container" id="requestErrorsContainer">';
-                    
-                    while ($error = pg_fetch_assoc($result)) {
-                        $time = new DateTime($error['created_at']);
-                        $time->setTimezone(new DateTimeZone('UTC'));
-                        $timestamp = $time->format('Y-m-d H:i:s');
-                        $isoTimestamp = $time->format('c'); // ISO 8601 format for conversion
-                        
-                        echo '<div class="log-entry error-entry">';
-                        echo '<div class="timestamp" data-utc="' . htmlspecialchars($isoTimestamp) . '" data-timezone-label="UTC">' . htmlspecialchars($timestamp) . ' UTC</div>';
-                        echo '<div class="error-message">';
-                        echo '<strong>Request:</strong> ' . htmlspecialchars($error['request']) . '<br>';
-                        echo '<strong>Result:</strong> ' . htmlspecialchars($error['result']);
-                        echo '</div>';
-                        echo '</div>';
-                    }
-                    
-                    echo '</div>';
-                }
-            }
-            ?>
-        </div>
-
-        <div class="log-section">
-            <?php
-            // Display Debug Stream log
-            readRegularLog($debugStreamLogPath, "Debug Stream Log (debugStream.log)");
-            ?>
-        </div>
-            </div>
-        </div>
-        <aside class="kagrenac-panel" id="kagrenacPanel">
-            <div class="kagrenac-header">
-                <div class="kagrenac-header-row">
-                    <h2>Ask Kagrenac</h2>
-                    <button id="kagToggleSettingsBtn" type="button" class="kagrenac-toggle-settings">Settings</button>
-                </div>
-                <div class="kagrenac-subtitle">Analyze logs and files with MCP tools.</div>
-            </div>
-            <div class="kagrenac-settings">
-                <div>
-                    <label for="kagConnector">LLM Connector</label>
-                    <select id="kagConnector"></select>
-                </div>
-                <div>
-                    <label for="kagApiBadge">API Badge</label>
-                    <select id="kagApiBadge"></select>
-                </div>
-                <div>
-                    <label for="kagModel">Model</label>
-                    <input id="kagModel" type="text" placeholder="anthropic/claude-sonnet-4">
-                </div>
-                <div>
-                    <label for="kagMaxRounds">Max Tool Rounds</label>
-                    <input id="kagMaxRounds" type="number" min="1" max="30" step="1" placeholder="10">
-                </div>
-                <div>
-                    <label for="kagSystemPrompt">System Prompt Override</label>
-                    <textarea id="kagSystemPrompt" placeholder="Leave blank to use server default prompt"></textarea>
-                </div>
-                <div class="settings-actions">
-                    <button class="settings-btn" id="kagSaveSettingsBtn" type="button">Save Settings</button>
-                    <button class="settings-btn" id="kagReloadSettingsBtn" type="button">Reload</button>
-                </div>
-            </div>
-            <div class="kagrenac-chat">
-                <div class="kagrenac-chat-history" id="kagChatHistory"></div>
-                <div class="kagrenac-chat-input">
-                    <textarea id="kagUserInput" placeholder="Ask about current errors, log patterns, or config issues..."></textarea>
-                    <div id="kagProcessingHint" class="kag-processing-hint" aria-live="polite">
-                        <span class="kag-processing-spinner"></span>
-                        <span>Kagrenac is analyzing your request...</span>
-                    </div>
-                    <button class="kagrenac-send" id="kagSendBtn" type="button">Send</button>
-                </div>
-            </div>
-        </aside>
-    </div>
-</div>
-</main>
-
-<!-- Modals -->
-<div id="errorLogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Apache Error Log</h2>
-            <button class="close-modal" onclick="closeModal('errorLogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Apache Error Log..." data-target="errorLogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="errorLogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="CHIMLogchimlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">CHIM Log</h2>
-            <button class="close-modal" onclick="closeModal('CHIMLogchimlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in CHIM Log..." data-target="CHIMLogchimlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="CHIMLogchimlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="LLMOutputoutputfromllmlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">LLM Output Log</h2>
-            <button class="close-modal" onclick="closeModal('LLMOutputoutputfromllmlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in LLM Output Log..." data-target="LLMOutputoutputfromllmlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="LLMOutputoutputfromllmlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="LLMContextcontextsenttollmlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">LLM Context Log</h2>
-            <button class="close-modal" onclick="closeModal('LLMContextcontextsenttollmlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in LLM Context Log..." data-target="LLMContextcontextsenttollmlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="LLMContextcontextsenttollmlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="LLMContextFastcontextsenttollmfastlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">LLM Context Fast Log</h2>
-            <button class="close-modal" onclick="closeModal('LLMContextFastcontextsenttollmfastlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in LLM Context Fast Log..." data-target="LLMContextFastcontextsenttollmfastlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="LLMContextFastcontextsenttollmfastlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="MonitorLogmonitorlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Monitor Log</h2>
-            <button class="close-modal" onclick="closeModal('MonitorLogmonitorlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Monitor Log..." data-target="MonitorLogmonitorlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="MonitorLogmonitorlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="ServiceLogservicelogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Service Log</h2>
-            <button class="close-modal" onclick="closeModal('ServiceLogservicelogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Service Log..." data-target="ServiceLogservicelogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="ServiceLogservicelogModalContent"></div>
-        </div>
-    </div>
-</div>
-<div id="PluginOutputouputtopluginlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Plugin Output Log</h2>
-            <button class="close-modal" onclick="closeModal('PluginOutputouputtopluginlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Plugin Output Log..." data-target="PluginOutputouputtopluginlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="PluginOutputouputtopluginlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="SpeechtoTextLogsttlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Speech-to-Text Log</h2>
-            <button class="close-modal" onclick="closeModal('SpeechtoTextLogsttlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Speech-to-Text Log..." data-target="SpeechtoTextLogsttlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="SpeechtoTextLogsttlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="VisionLogvisionlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Vision Log</h2>
-            <button class="close-modal" onclick="closeModal('VisionLogvisionlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Vision Log..." data-target="VisionLogvisionlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="VisionLogvisionlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<div id="DebugStreamLogdebugstreamlogModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Debug Stream Log</h2>
-            <button class="close-modal" onclick="closeModal('DebugStreamLogdebugstreamlogModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Debug Stream Log..." data-target="DebugStreamLogdebugstreamlogModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="DebugStreamLogdebugstreamlogModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<!-- Add Request Errors Modal -->
-<div id="requestErrorsModal" class="modal">
-    <div class="modal-content">
-        <div class="modal-header">
-            <h2 class="modal-title">Request Errors</h2>
-            <button class="close-modal" onclick="closeModal('requestErrorsModal')">&times;</button>
-        </div>
-        <div class="modal-search-container">
-            <input type="text" class="modal-search-input" placeholder="Search in Request Errors..." data-target="requestErrorsModalContent">
-        </div>
-        <div class="modal-body">
-            <div id="requestErrorsModalContent"></div>
-        </div>
-    </div>
-</div>
-
-<script>
-// Hide loading overlay and show content when everything is loaded
-window.addEventListener('load', function() {
-    // Small delay to ensure logs are rendered
-    setTimeout(function() {
-        document.getElementById('loadingOverlay').style.display = 'none';
-        document.getElementById('logGrid').classList.add('loaded');
-    }, 500);
-});
-
-// Function to refresh logs via AJAX
-function refreshLogs() {
-    const refreshButton = document.getElementById('refreshLogs');
-    const logContainers = document.querySelectorAll('.log-container');
-    const loadingOverlay = document.getElementById('loadingOverlay');
-    
-    // Prevent multiple refreshes
-    if (refreshButton.classList.contains('refreshing')) {
-        return;
-    }
-    
-    // Add refreshing state and show loading overlay
-    refreshButton.classList.add('refreshing');
-    loadingOverlay.style.display = 'flex';
-    
-    // Make AJAX request to current page
-    fetch(window.location.href)
-        .then(response => response.text())
-        .then(html => {
-            // Create a temporary element to parse the HTML
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            
-            // Update each log container
-            logContainers.forEach(container => {
-                const containerId = container.id;
-                const newContainer = doc.getElementById(containerId);
-                if (newContainer) {
-                    container.innerHTML = newContainer.innerHTML;
-                }
-            });
-            
-            // Re-apply timezone conversion if in local mode
-            const timezoneMode = localStorage.getItem('chim_logs_timezone') || 'utc';
-            if (timezoneMode === 'local' && typeof window.convertTimestamps === 'function') {
-                setTimeout(() => {
-                    window.convertTimestamps(true);
-                }, 100);
-            }
-        })
-        .catch(error => {
-            console.error('Error refreshing logs:', error);
-            alert('Failed to refresh logs. Please try again.');
-        })
-        .finally(() => {
-            // Remove refreshing state and hide loading overlay
-            refreshButton.classList.remove('refreshing');
-            loadingOverlay.style.display = 'none';
-        });
+// Logs must render even when PostgreSQL is down, so this page never loads
+// profile_loader.php (its database connection die()s) unless the database answers.
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
 }
 
-// Add click event listener to refresh button
-document.getElementById('refreshLogs').addEventListener('click', refreshLogs);
+$scriptPath = strval($_SERVER['SCRIPT_NAME'] ?? '');
+$uiPos = strpos($scriptPath, '/ui/');
+$webRoot = $uiPos !== false ? substr($scriptPath, 0, $uiPos) : '';
+$webRoot = rtrim($webRoot, '/');
 
-// Add click event listener to download button
-document.getElementById('downloadLogs').addEventListener('click', function() {
-    window.location.href = window.location.pathname + '?download_logs=1';
-});
+$embedParam = strtolower(trim(strval($_GET['embed'] ?? '')));
+$isEmbeddedView = in_array($embedParam, ['1', 'true', 'yes', 'on'], true);
 
-// Search functionality - non-destructive, just highlights and hides/shows
-document.querySelectorAll('.search-input, .modal-search-input').forEach(input => {
-    const targetId = input.getAttribute('data-target');
-    const container = document.getElementById(targetId);
+if (empty($_SESSION['server_logs_csrf'])) {
+    $_SESSION['server_logs_csrf'] = bin2hex(random_bytes(32));
+}
+$serverLogsCsrf = strval($_SESSION['server_logs_csrf']);
 
-    function performSearch() {
-        if (!container) return;
+// Auto-trim (lib/log_trim.php) keeps the last 10,000 lines of each log on server startup.
+// A short-timeout connection that fails quietly; the setting then shows as unknown.
+$logsDbConn = function_exists('pg_connect')
+    ? @pg_connect('host=localhost port=5432 dbname=dwemer user=dwemer password=dwemer connect_timeout=3')
+    : false;
+$isPost = strtoupper(strval($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST';
+if ($isPost && strval($_POST['action'] ?? '') === 'toggle_auto_trim_logs') {
+    if (!hash_equals($serverLogsCsrf, strval($_POST['csrf'] ?? ''))) {
+        http_response_code(403);
+        echo 'Invalid or expired form. Reload the page and try again.';
+        exit;
+    }
+    if ($logsDbConn) {
+        // The button shows the stored state, so a failed write is visible after the redirect.
+        @pg_query($logsDbConn, "CREATE SCHEMA IF NOT EXISTS chim_meta");
+        @pg_query($logsDbConn, "CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
+        $result = @pg_query($logsDbConn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
+        $row = $result ? pg_fetch_assoc($result) : false;
+        $currentlyEnabled = !is_array($row) || in_array(strtolower(trim(strval($row['value'] ?? ''))), ['true', '1', 'yes', 'on'], true);
+        @pg_query_params(
+            $logsDbConn,
+            "INSERT INTO chim_meta.settings (key, value) VALUES ('AUTO_TRIM_LOGS_ENABLED', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            [$currentlyEnabled ? 'false' : 'true']
+        );
+    }
+    $queryString = strval($_SERVER['QUERY_STRING'] ?? '');
+    header('Location: ' . $scriptPath . ($queryString !== '' ? '?' . $queryString : ''));
+    exit;
+}
 
-        const searchTerm = input.value.trim();
-        
-        // Get all entries
-        const entries = container.querySelectorAll('.log-entry, .error-entry, .llm-block');
-        
-        // If search is empty, show all entries (except those hidden by filters) and remove highlights
-        if (!searchTerm) {
-            entries.forEach(entry => {
-                // Remove search hiding, but keep filter hiding
-                entry.classList.remove('hidden-by-search');
-                // Remove all highlights
-                entry.querySelectorAll('.highlight').forEach(highlight => {
-                    const text = highlight.textContent;
-                    highlight.replaceWith(text);
-                });
-            });
+// null means the database could not be reached, so the state is unknown.
+$autoTrimEnabled = null;
+if ($logsDbConn) {
+    $autoTrimEnabled = true; // A missing row or settings table means the default (enabled) applies.
+    $result = @pg_query($logsDbConn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
+    $row = $result ? pg_fetch_assoc($result) : false;
+    if (is_array($row) && isset($row['value'])) {
+        $autoTrimEnabled = in_array(strtolower(trim(strval($row['value']))), ['true', '1', 'yes', 'on'], true);
+    }
+    pg_close($logsDbConn);
+}
+
+// The navbar needs the profile loader and the database, so it is skipped while the database is down.
+$showNavbar = !$isEmbeddedView && $autoTrimEnabled !== null;
+if ($showNavbar) {
+    require_once(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "profile_loader.php");
+}
+
+$TITLE = "🌲 CHIM Server Logs";
+$debugPaneLink = false;
+ob_start();
+include(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "tmpl" . DIRECTORY_SEPARATOR . "head.html");
+if ($showNavbar) {
+    include(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "tmpl" . DIRECTORY_SEPARATOR . "navbar.php");
+}
+$serverLogsCssFile = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'css' . DIRECTORY_SEPARATOR . 'server-logs.css';
+?>
+<link rel="stylesheet" href="<?= h($webRoot) ?>/ui/css/main.css">
+<link rel="stylesheet" href="<?= h($webRoot) ?>/ui/css/server-logs.css?v=<?= (int) @filemtime($serverLogsCssFile) ?>">
+
+<main class="server-logs-page<?= $isEmbeddedView ? ' is-embedded' : '' ?>">
+<div class="loading-overlay active" id="loadingOverlay">
+    <div class="loading-content">
+        <div class="loading-spinner"></div>
+        <p class="loading-text">Loading logs...</p>
+    </div>
+</div>
+
+<section class="server-logs-shell" id="tab-chim" data-loaded="0">
+    <div class="title-container">
+        <h1>CHIM Server Logs</h1>
+        <div class="toolbar-actions">
+            <a class="refresh-button diagnostics-button" href="http://127.0.0.1:7135/download-diagnostics" target="diagnosticsDownloadFrame" title="Generate the DwemerDistro Launcher diagnostic report and download it through your browser">
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 0h5.086A1.5 1.5 0 0 1 10.146.44l3.414 3.414A1.5 1.5 0 0 1 14 4.914V14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V2a2 2 0 0 1 2-2zm5 1.5V4a.5.5 0 0 0 .5.5h2.5L9 1.5zM5 7.5h6V9H5V7.5zm0 3h6V12H5v-1.5z"/></svg>
+                <span>Download Logs</span>
+            </a>
+            <button class="refresh-button tab-refresh-button" type="button" title="Reload CHIM logs">
+                <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 3a5 5 0 0 0-5 5H1l3.5 3.5L8 8H6a2 2 0 1 1 2 2v2a4 4 0 1 0-4-4H2a6 6 0 1 1 6 6v-2a4 4 0 0 0 0-8z"/></svg>
+                <span>Refresh Logs</span>
+            </button>
+            <button class="refresh-button tab-timezone-button" type="button" title="Toggle UTC/local browser time">
+                <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71V3.5z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16zm7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0z"/></svg>
+                <span>Timezone: UTC</span>
+            </button>
+            <form class="auto-trim-form" method="post">
+                <input type="hidden" name="action" value="toggle_auto_trim_logs">
+                <input type="hidden" name="csrf" value="<?= h($serverLogsCsrf) ?>">
+<?php if ($autoTrimEnabled === null): ?>
+                <button class="refresh-button" type="button" disabled title="The CHIM database is not reachable, so the auto-trim setting cannot be read or changed">
+                    <span>Auto-trim: unknown</span>
+<?php else: ?>
+                <button class="refresh-button" type="submit" title="Toggle auto-trim on server startup (keeps the last 10,000 lines of each log)">
+                    <span>Auto-trim: <?= $autoTrimEnabled ? 'On' : 'Off' ?></span>
+<?php endif; ?>
+                </button>
+            </form>
+            <div class="toolbar-menu" data-toolbar-menu>
+                <button class="refresh-button toolbar-menu-toggle" type="button" id="toolbarMenuButton-chim" aria-haspopup="menu" aria-expanded="false" aria-controls="toolbarMenu-chim" title="More CHIM log options">
+                    <span>Other Logs</span>
+                    <svg class="toolbar-menu-caret" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.5 5.5h9L8 11z"/></svg>
+                </button>
+                <div class="toolbar-menu-panel" id="toolbarMenu-chim" role="menu" aria-labelledby="toolbarMenuButton-chim" hidden>
+                    <button class="toolbar-menu-item tab-download-button" type="button" role="menuitem">
+                        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a1 1 0 0 1 1 1v6h2.586l-2.293 2.293a1 1 0 0 1-1.414 0L5.586 7H8V1a1 1 0 0 1 1-1zM4 11h8a2 2 0 0 1 2 2v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1a2 2 0 0 1 2-2z"/></svg>
+                        <span>Download visible logs (.txt)</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="file-log-grid" data-log-grid="chim" aria-live="polite"></div>
+</section>
+
+<!-- Receives the launcher diagnostic report download so this page never navigates away. -->
+<iframe name="diagnosticsDownloadFrame" title="Launcher diagnostics download target" tabindex="-1" aria-hidden="true" hidden></iframe>
+
+<script>
+(function() {
+    const TIMEZONE_KEY = 'chim_server_logs_timezone';
+    const UTC_MODE = 'utc';
+    const LOCAL_MODE = 'local';
+    const logPanelApiBase = <?= json_encode($scriptPath, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES) ?>;
+    const diagnosticsDownloadOrigin = 'http://127.0.0.1:7135';
+    const diagnosticsDownloadFrame = document.querySelector('iframe[name="diagnosticsDownloadFrame"]');
+    const diagnosticsButtons = Array.from(document.querySelectorAll('.diagnostics-button'));
+    const panel = document.getElementById('tab-chim');
+    const grid = panel ? panel.querySelector('[data-log-grid="chim"]') : null;
+
+    let useLocalTime = false;
+    try {
+        useLocalTime = (localStorage.getItem(TIMEZONE_KEY) || UTC_MODE) === LOCAL_MODE;
+    } catch (error) {
+        // Storage can be blocked in some embeds; UTC stays the default.
+    }
+    let panelLoadPromise = null;
+    let diagnosticsLoadingButton = null;
+    let diagnosticsLoadingTimeout = null;
+
+    function setDiagnosticsLoading(button) {
+        if (diagnosticsLoadingTimeout !== null) {
+            window.clearTimeout(diagnosticsLoadingTimeout);
+        }
+
+        diagnosticsLoadingButton = button;
+        button.setAttribute('aria-busy', 'true');
+        button.setAttribute('aria-disabled', 'true');
+        diagnosticsLoadingTimeout = window.setTimeout(clearDiagnosticsLoading, 120000);
+    }
+
+    function clearDiagnosticsLoading() {
+        if (diagnosticsLoadingButton) {
+            diagnosticsLoadingButton.removeAttribute('aria-busy');
+            diagnosticsLoadingButton.removeAttribute('aria-disabled');
+        }
+
+        if (diagnosticsLoadingTimeout !== null) {
+            window.clearTimeout(diagnosticsLoadingTimeout);
+        }
+
+        diagnosticsLoadingButton = null;
+        diagnosticsLoadingTimeout = null;
+    }
+
+    diagnosticsButtons.forEach((button) => {
+        button.addEventListener('click', (event) => {
+            if (button.getAttribute('aria-busy') === 'true') {
+                event.preventDefault();
+                return;
+            }
+
+            setDiagnosticsLoading(button);
+        });
+    });
+
+    window.addEventListener('message', (event) => {
+        if (event.origin !== diagnosticsDownloadOrigin
+            || !diagnosticsDownloadFrame
+            || event.source !== diagnosticsDownloadFrame.contentWindow
+            || !event.data
+            || (event.data.type !== 'dwemerdistro-diagnostics-ready'
+                && event.data.type !== 'dwemerdistro-diagnostics-error')) {
             return;
         }
 
-        const searchLower = searchTerm.toLowerCase();
-        let hasMatches = false;
+        clearDiagnosticsLoading();
+    });
 
-        entries.forEach(entry => {
-            // Remove any existing highlights from this entry before checking/applying new ones
-            entry.querySelectorAll('.highlight').forEach(highlight => {
-                const text = highlight.textContent;
-                highlight.replaceWith(text);
-            });
-            
-            // Normalize the entry to merge adjacent text nodes back together
-            entry.normalize();
-            
-            const entryText = entry.textContent.toLowerCase();
-            
-            if (entryText.includes(searchLower)) {
-                entry.classList.remove('hidden-by-search');
-                hasMatches = true;
-                
-                // Highlight matches in text nodes only, preserving structure
-                highlightInElement(entry, searchTerm);
+    function setTimezoneMode(mode) {
+        try {
+            localStorage.setItem(TIMEZONE_KEY, mode);
+        } catch (error) {
+            // Not persisted; the toggle still applies to this view.
+        }
+    }
+
+    function formatUtc(date) {
+        const pad = (value) => String(value).padStart(2, '0');
+        return date.getUTCFullYear() + '-' +
+            pad(date.getUTCMonth() + 1) + '-' +
+            pad(date.getUTCDate()) + ' ' +
+            pad(date.getUTCHours()) + ':' +
+            pad(date.getUTCMinutes()) + ':' +
+            pad(date.getUTCSeconds()) + ' UTC';
+    }
+
+    function formatLocal(date) {
+        return date.toLocaleString() + ' Local';
+    }
+
+    function convertTimestampElements(scope) {
+        const root = scope || document;
+        root.querySelectorAll('.timestamp[data-utc], .time-value[data-utc]').forEach((element) => {
+            const iso = element.getAttribute('data-utc');
+            if (!iso) {
+                return;
+            }
+            const date = new Date(iso);
+            if (Number.isNaN(date.getTime())) {
+                return;
+            }
+            element.textContent = useLocalTime ? formatLocal(date) : formatUtc(date);
+        });
+    }
+
+    function updateTimezoneToggleText() {
+        const label = useLocalTime ? 'Timezone: Local' : 'Timezone: UTC';
+        document.querySelectorAll('.tab-timezone-button').forEach((toggle) => {
+            const span = toggle.querySelector('span');
+            if (span) {
+                span.textContent = label;
             } else {
-                entry.classList.add('hidden-by-search');
+                toggle.textContent = label;
             }
         });
+    }
 
-        // Show "no results" message if needed
-        const existingNoResults = container.querySelector('.no-results');
-        if (!hasMatches) {
-            if (!existingNoResults) {
-                const noResults = document.createElement('div');
-                noResults.className = 'no-results';
-                noResults.textContent = 'No matches found';
-                container.appendChild(noResults);
+    // Copies text, falling back to a hidden textarea where the async clipboard API is blocked (iframes, plain HTTP).
+    async function copyTextToClipboard(text) {
+        const value = String(text || '');
+        if (value === '') {
+            return false;
+        }
+
+        try {
+            if (navigator.clipboard && window.isSecureContext) {
+                await navigator.clipboard.writeText(value);
+                return true;
             }
-        } else {
-            if (existingNoResults) {
-                existingNoResults.remove();
-            }
+        } catch (error) {
+            // Fallback path below.
+        }
+
+        try {
+            const textarea = document.createElement('textarea');
+            textarea.value = value;
+            textarea.setAttribute('readonly', 'readonly');
+            textarea.style.position = 'fixed';
+            textarea.style.top = '-9999px';
+            textarea.style.left = '-9999px';
+            document.body.appendChild(textarea);
+            textarea.select();
+            textarea.setSelectionRange(0, value.length);
+            const copied = document.execCommand('copy');
+            document.body.removeChild(textarea);
+            return copied;
+        } catch (error) {
+            return false;
         }
     }
 
-    // Function to highlight text within an element without breaking structure
-    function highlightInElement(element, searchTerm) {
-        const escapedTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp('(' + escapedTerm + ')', 'gi');
-        
-        // Get all text nodes
-        const walker = document.createTreeWalker(
-            element,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: function(node) {
-                    // Skip if parent already has highlight or is a script/style
-                    if (node.parentElement.classList.contains('highlight') ||
-                        node.parentElement.tagName === 'SCRIPT' ||
-                        node.parentElement.tagName === 'STYLE') {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-                    // Only process nodes that contain the search term
-                    if (node.textContent.toLowerCase().includes(searchTerm.toLowerCase())) {
-                        return NodeFilter.FILTER_ACCEPT;
-                    }
-                    return NodeFilter.FILTER_REJECT;
-                }
+    function applySearchToContainer(container, query) {
+        const q = query.trim().toLowerCase();
+        container.querySelectorAll('.log-entry, tr').forEach((row) => {
+            if (!q) {
+                row.style.display = '';
+                return;
             }
-        );
+            const text = (row.textContent || '').toLowerCase();
+            row.style.display = text.includes(q) ? '' : 'none';
+        });
+    }
 
-        const textNodes = [];
-        let node;
-        while (node = walker.nextNode()) {
-            textNodes.push(node);
+    function updateLevelCounts(containerId) {
+        const container = document.getElementById(containerId + '_container');
+        if (!container) {
+            return;
+        }
+        ['error', 'warn', 'info', 'debug', 'trace'].forEach((level) => {
+            const countEl = document.getElementById(containerId + '_' + level + '_count');
+            if (!countEl) {
+                return;
+            }
+            const count = container.querySelectorAll('.log-entry[data-level="' + level + '"]').length;
+            countEl.textContent = String(count);
+        });
+    }
+
+    function applyLevelFilters(containerId) {
+        const container = document.getElementById(containerId + '_container');
+        if (!container) {
+            return;
         }
 
-        // Process each text node
-        textNodes.forEach(textNode => {
-            const text = textNode.textContent;
-            const fragment = document.createDocumentFragment();
-            let lastIndex = 0;
-            let hasMatch = false;
-            
-            text.replace(regex, (match, p1, offset) => {
-                hasMatch = true;
-                // Add text before match
-                if (offset > lastIndex) {
-                    fragment.appendChild(document.createTextNode(text.substring(lastIndex, offset)));
+        const queryInput = document.querySelector('.search-input[data-target="' + containerId + '_container"]');
+        const query = queryInput ? (queryInput.value || '').trim().toLowerCase() : '';
+
+        const levelEnabled = {};
+        document.querySelectorAll('.level-filter[data-container="' + containerId + '"]').forEach((checkbox) => {
+            levelEnabled[checkbox.dataset.level] = checkbox.checked;
+        });
+
+        container.querySelectorAll('.log-entry').forEach((entry) => {
+            const level = entry.dataset.level || '';
+            const levelPass = !level || !!levelEnabled[level];
+            const searchPass = !query || ((entry.textContent || '').toLowerCase().includes(query));
+            entry.style.display = levelPass && searchPass ? '' : 'none';
+        });
+    }
+
+    // Fetches the rendered log cards; Refresh calls it again with force set.
+    function loadLogPanel(force) {
+        if (!panel || !grid) {
+            return Promise.resolve(false);
+        }
+        if (panelLoadPromise) {
+            return panelLoadPromise;
+        }
+        if (panel.dataset.loaded === '1' && !force) {
+            return Promise.resolve(true);
+        }
+
+        panelLoadPromise = (async () => {
+            grid.setAttribute('aria-busy', 'true');
+            grid.innerHTML = '<div class="info-message" role="status">Loading logs...</div>';
+
+            try {
+                const url = new URL(logPanelApiBase, window.location.href);
+                url.search = '';
+                url.searchParams.set('log_panel', 'chim');
+                const response = await fetch(url.toString(), {
+                    credentials: 'same-origin',
+                    headers: { 'Accept': 'text/html' },
+                });
+                if (!response.ok) {
+                    throw new Error('HTTP ' + String(response.status));
                 }
-                // Add highlighted match
-                const mark = document.createElement('mark');
-                mark.className = 'highlight';
-                mark.textContent = match;
-                fragment.appendChild(mark);
-                lastIndex = offset + match.length;
-                return match; // Return value doesn't matter, we're just iterating
+
+                grid.innerHTML = await response.text();
+                panel.dataset.loaded = '1';
+                initializeLogControls(grid);
+                return true;
+            } catch (error) {
+                grid.innerHTML = '<div class="error-message" role="alert">Could not load logs. <button class="filter-btn lazy-panel-retry" type="button">Retry</button></div>';
+                const retryButton = grid.querySelector('.lazy-panel-retry');
+                if (retryButton) {
+                    retryButton.addEventListener('click', () => {
+                        loadLogPanel(true);
+                    });
+                }
+                return false;
+            } finally {
+                grid.removeAttribute('aria-busy');
+                panelLoadPromise = null;
+            }
+        })();
+
+        return panelLoadPromise;
+    }
+
+    // Saves only the entries currently visible after level and search filters.
+    function downloadPanelLogs() {
+        if (!panel) {
+            return;
+        }
+
+        const chunks = [];
+        panel.querySelectorAll('.log-section').forEach((section) => {
+            const titleNode = section.querySelector('.section-header h2');
+            const title = titleNode ? titleNode.textContent.trim() : 'Log';
+            chunks.push('==== ' + title + ' ====');
+            section.querySelectorAll('.log-entry').forEach((row) => {
+                if (row instanceof HTMLElement) {
+                    const display = window.getComputedStyle(row).display;
+                    if (display === 'none') {
+                        return;
+                    }
+                }
+                const line = String(row.textContent || '').replace(/\r?\n$/, '');
+                if (line !== '') {
+                    chunks.push(line);
+                }
             });
-            
-            // Only replace the node if we found matches
-            if (hasMatch) {
-                // Add remaining text
-                if (lastIndex < text.length) {
-                    fragment.appendChild(document.createTextNode(text.substring(lastIndex)));
-                }
-                textNode.replaceWith(fragment);
+            chunks.push('');
+        });
+
+        const blob = new Blob([chunks.join('\n')], { type: 'text/plain;charset=utf-8' });
+        const now = new Date();
+        const stamp = [
+            now.getUTCFullYear(),
+            String(now.getUTCMonth() + 1).padStart(2, '0'),
+            String(now.getUTCDate()).padStart(2, '0'),
+            String(now.getUTCHours()).padStart(2, '0'),
+            String(now.getUTCMinutes()).padStart(2, '0'),
+            String(now.getUTCSeconds()).padStart(2, '0')
+        ].join('');
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'chim_logs_' + stamp + '.txt';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(link.href);
+    }
+
+    function closeToolbarMenu(menu, returnFocus) {
+        if (!menu || !menu.classList.contains('open')) {
+            return;
+        }
+        const toggle = menu.querySelector('.toolbar-menu-toggle');
+        const menuPanel = menu.querySelector('.toolbar-menu-panel');
+        menu.classList.remove('open');
+        if (menuPanel) {
+            menuPanel.hidden = true;
+        }
+        if (toggle) {
+            toggle.setAttribute('aria-expanded', 'false');
+            if (returnFocus) {
+                toggle.focus();
             }
+        }
+    }
+
+    function openToolbarMenu(menu) {
+        const toggle = menu.querySelector('.toolbar-menu-toggle');
+        const menuPanel = menu.querySelector('.toolbar-menu-panel');
+        if (!toggle || !menuPanel) {
+            return;
+        }
+        menu.classList.add('open');
+        menuPanel.hidden = false;
+        toggle.setAttribute('aria-expanded', 'true');
+        const firstItem = menuPanel.querySelector('.toolbar-menu-item');
+        if (firstItem) {
+            firstItem.focus();
+        }
+    }
+
+    function setLlmSectionOpenState(containerId, open) {
+        const container = document.getElementById(containerId);
+        if (!container) {
+            return;
+        }
+
+        container.querySelectorAll('details.llm-collapsible').forEach((entry) => {
+            entry.open = open;
         });
     }
 
-    // Add event listeners for both input and keyup events
-    input.addEventListener('input', performSearch);
-    input.addEventListener('keyup', performSearch);
-});
+    // Wires search, level filters, LLM open/close and expand buttons inside freshly loaded log cards.
+    function initializeLogControls(scope) {
+        const root = scope || document;
 
-// Function to open modal with special handling for LLM output
-function openModal(modalId, sourceId) {
-    const modal = document.getElementById(modalId);
-    const contentId = modalId + 'Content';
-    const content = document.getElementById(contentId);
-    const sourceContainer = document.getElementById(sourceId);
-    
-    if (sourceContainer && modal) {
-        // Special handling for LLM output log
-        if (modalId === 'LLMOutputoutputfromllmlogModal') {
-            // Clone the content but preserve the block structure
-            content.innerHTML = sourceContainer.innerHTML;
-        } else {
-            content.innerHTML = sourceContainer.innerHTML;
-        }
-        modal.style.display = 'block';
-        
-        // Apply timezone conversion if in local mode
-        const timezoneMode = localStorage.getItem('chim_logs_timezone') || 'utc';
-        if (timezoneMode === 'local' && typeof window.convertTimestamps === 'function') {
-            setTimeout(() => {
-                window.convertTimestamps(true);
-            }, 50);
-        }
-        
-        // Initialize search functionality for the modal
-        const modalSearchInput = modal.querySelector('.modal-search-input');
-        if (modalSearchInput) {
-            const originalContent = content.innerHTML;
-            
-            modalSearchInput.addEventListener('input', function() {
-                const searchTerm = this.value.trim();
-                if (!searchTerm) {
-                    content.innerHTML = originalContent;
+        root.querySelectorAll('.search-input').forEach((input) => {
+            input.addEventListener('input', () => {
+                const targetId = input.dataset.target || '';
+                const containerId = targetId.replace('_container', '');
+                applyLevelFilters(containerId);
+            });
+        });
+
+        root.querySelectorAll('.modal-search-input').forEach((input) => {
+            input.addEventListener('input', () => {
+                const targetId = input.dataset.target || '';
+                const target = document.getElementById(targetId);
+                if (!target) {
+                    return;
+                }
+                applySearchToContainer(target, input.value || '');
+            });
+        });
+
+        root.querySelectorAll('.level-filter').forEach((checkbox) => {
+            checkbox.addEventListener('change', () => {
+                const containerId = checkbox.dataset.container || '';
+                if (!containerId) {
+                    return;
+                }
+                applyLevelFilters(containerId);
+            });
+        });
+
+        root.querySelectorAll('.filter-btn').forEach((button) => {
+            button.addEventListener('click', () => {
+                const containerId = button.dataset.container || '';
+                const action = button.dataset.action || '';
+                if (!containerId) {
+                    return;
+                }
+                document.querySelectorAll('.level-filter[data-container="' + containerId + '"]').forEach((checkbox) => {
+                    checkbox.checked = action === 'all';
+                });
+                applyLevelFilters(containerId);
+            });
+        });
+
+        root.querySelectorAll('.llm-section-btn').forEach((button) => {
+            button.addEventListener('click', () => {
+                const targetId = button.dataset.target || '';
+                const action = button.dataset.detailsAction || '';
+                if (!targetId) {
                     return;
                 }
 
-                if (modalId === 'LLMOutputoutputfromllmlogModal') {
-                    // Special search handling for LLM output blocks
-                    const blocks = content.querySelectorAll('.llm-block');
-                    blocks.forEach(block => {
-                        const blockText = block.textContent.toLowerCase();
-                        if (blockText.includes(searchTerm.toLowerCase())) {
-                            block.style.display = '';
-                            // Highlight the matching text
-                            const escapedSearchTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                            const regex = new RegExp(escapedSearchTerm, 'gi');
-                            const messages = block.querySelectorAll('.llm-content');
-                            messages.forEach(msg => {
-                                const text = msg.textContent;
-                                if (text.match(regex)) {
-                                    msg.innerHTML = text.replace(regex, match => '<span class="highlight">' + match + '</span>');
-                                }
-                            });
-                        } else {
-                            block.style.display = 'none';
-                        }
-                    });
-                } else {
-                    // Regular search for other logs
-                    let regex;
-                    try {
-                        const regexPattern = /^\/.+\/[gimuy]*$/;
-                        if (regexPattern.test(searchTerm)) {
-                            const parts = searchTerm.split('/');
-                            const flags = parts.pop();
-                            const pattern = parts.slice(1).join('/');
-                            regex = new RegExp(pattern, flags);
-                        } else {
-                            const escapedSearchTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                            regex = new RegExp(escapedSearchTerm, 'gi');
-                        }
-                    } catch (e) {
-                        console.error('Invalid regex:', e);
-                        return;
-                    }
-
-                    const textContent = content.textContent;
-                    const matches = textContent.match(regex);
-                    
-                    if (!matches) {
-                        content.innerHTML = '<div class="no-results">No matches found</div>';
-                        return;
-                    }
-
-                    const highlightedContent = textContent.replace(regex, match => '<span class="highlight">' + match + '</span>');
-                    content.innerHTML = '<pre class="log-content">' + highlightedContent + '</pre>';
-                }
+                setLlmSectionOpenState(targetId, action === 'open');
             });
+        });
+
+        root.querySelectorAll('.log-container[data-level-filter="1"]').forEach((container) => {
+            const containerId = (container.id || '').replace('_container', '');
+            if (containerId === '') {
+                return;
+            }
+            updateLevelCounts(containerId);
+            applyLevelFilters(containerId);
+        });
+
+        root.querySelectorAll('.expand-button').forEach((button) => {
+            button.addEventListener('click', () => {
+                const sourceId = button.getAttribute('data-source') || '';
+                const modalId = button.getAttribute('data-modal') || '';
+                if (!sourceId || !modalId) {
+                    return;
+                }
+
+                const source = document.getElementById(sourceId);
+                const modal = document.getElementById(modalId);
+                const modalContent = document.getElementById(modalId + '_content');
+                if (!source || !modal || !modalContent) {
+                    return;
+                }
+
+                modalContent.innerHTML = '<div class="log-container">' + source.innerHTML + '</div>';
+                modal.style.display = 'block';
+                convertTimestampElements(modal);
+            });
+        });
+
+        convertTimestampElements(root);
+    }
+
+    document.body.addEventListener('click', async (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        const closeButton = target ? target.closest('.close-modal') : null;
+        if (closeButton instanceof HTMLElement) {
+            const modalId = closeButton.getAttribute('data-close-modal');
+            const modal = modalId ? document.getElementById(modalId) : null;
+            if (modal) {
+                modal.style.display = 'none';
+            }
+            return;
         }
-    }
-}
 
-function closeModal(modalId) {
-    const modal = document.getElementById(modalId);
-    if (modal) {
-        modal.style.display = 'none';
-    }
-}
+        const copyBtn = target ? target.closest('.copy-llm-btn') : null;
+        if (!(copyBtn instanceof HTMLElement)) {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
 
-// Close modal when clicking outside
-window.onclick = function(event) {
-    if (event.target.classList.contains('modal')) {
-        event.target.style.display = 'none';
-    }
-}
+        const llmBlock = copyBtn.closest('.llm-block');
+        if (!(llmBlock instanceof HTMLElement)) {
+            return;
+        }
 
-// Close modal with Escape key
-document.addEventListener('keydown', function(event) {
-    if (event.key === 'Escape') {
-        const modals = document.querySelectorAll('.modal');
-        modals.forEach(modal => {
+        const copyChunks = Array.from(llmBlock.querySelectorAll('.llm-copy-content'));
+        let content = '';
+        if (copyChunks.length > 0) {
+            content = copyChunks
+                .map((node) => String(node.textContent || ''))
+                .join('\n')
+                .replace(/\s+$/, '');
+        } else {
+            const contentNode = llmBlock.querySelector('.log-message .llm-content');
+            content = contentNode ? String(contentNode.textContent || '').replace(/\s+$/, '') : '';
+        }
+        const copied = content !== '' ? await copyTextToClipboard(content) : false;
+
+        copyBtn.classList.remove('copied', 'failed');
+        copyBtn.classList.add(copied ? 'copied' : 'failed');
+        copyBtn.setAttribute('title', copied ? 'Copied' : 'Copy failed');
+        window.setTimeout(() => {
+            copyBtn.classList.remove('copied', 'failed');
+            copyBtn.setAttribute('title', 'Copy to clipboard');
+        }, 1200);
+    });
+
+    window.addEventListener('click', (event) => {
+        if (event.target && event.target.classList && event.target.classList.contains('log-modal')) {
+            event.target.style.display = 'none';
+        }
+    });
+
+    document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape') {
+            return;
+        }
+        document.querySelectorAll('.log-modal').forEach((modal) => {
             modal.style.display = 'none';
         });
-    }
-});
-
-// Add data-modal-target attributes to log containers
-document.querySelectorAll('.log-container').forEach(container => {
-    const modalId = container.id.replace('Container', 'Modal');
-    container.setAttribute('data-modal-target', modalId);
-});
-
-// Update the highlight style to be more subtle
-const style = document.createElement('style');
-style.textContent = `
-    mark.highlight {
-        background-color: rgba(255, 193, 7, 0.5);
-        color: inherit;
-        border-radius: 2px;
-        padding: 1px 2px;
-    }
-    .log-entry, .error-entry {
-        width: 100%;
-    }
-    .log-message, .error-message {
-        width: auto;
-        flex: 1;
-    }
-    .error-entry .error-message strong {
-        margin-right: 5px;
-    }
-`;
-document.head.appendChild(style);
-
-// JavaScript for copy to clipboard (with iframe fallback)
-// Fallback copy function for iframes and older browsers
-function copyToClipboardFallback(text) {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '0';
-    textarea.style.width = '2em';
-    textarea.style.height = '2em';
-    textarea.style.padding = '0';
-    textarea.style.border = 'none';
-    textarea.style.outline = 'none';
-    textarea.style.boxShadow = 'none';
-    textarea.style.background = 'transparent';
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    
-    let success = false;
-    try {
-        success = document.execCommand('copy');
-    } catch (err) {
-        console.error('Fallback copy failed:', err);
-    }
-    
-    document.body.removeChild(textarea);
-    return success;
-}
-
-// Main copy function with fallback
-function copyToClipboard(text) {
-    // Try modern clipboard API first
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        return navigator.clipboard.writeText(text)
-            .then(() => true)
-            .catch(err => {
-                console.warn('Clipboard API failed, using fallback:', err);
-                return copyToClipboardFallback(text);
-            });
-    } else {
-        // Use fallback immediately if clipboard API not available
-        return Promise.resolve(copyToClipboardFallback(text));
-    }
-}
-
-// No need for DOMContentLoaded since this script runs at the end of the body
-document.body.addEventListener('click', function(event) {
-    // Use closest to handle clicks on the button or any child elements (like the emoji)
-    const copyBtn = event.target.closest('.copy-llm-btn');
-    if (copyBtn) {
-        const llmBlock = copyBtn.closest('.llm-block');
-        if (llmBlock) {
-            let contentToCopy = '';
-            // Try to find LLM output content (multiple divs)
-            const outputMessages = llmBlock.querySelectorAll('.log-message .llm-content');
-            if (outputMessages.length > 0) {
-                outputMessages.forEach(msg => {
-                    contentToCopy += msg.textContent.trim() + '\n';
-                });
-            } else {
-                // Try to find LLM context content (preformatted text)
-                const contextMessage = llmBlock.querySelector('.log-message pre.llm-content');
-                if (contextMessage) {
-                    contentToCopy = contextMessage.textContent;
-                }
-            }
-
-            contentToCopy = contentToCopy.trim();
-
-            if (contentToCopy) {
-                copyToClipboard(contentToCopy)
-                    .then((success) => {
-                        if (success) {
-                            copyBtn.textContent = '✅'; // Copied!
-                            setTimeout(() => {
-                                copyBtn.textContent = '📋'; // Reset icon
-                            }, 1500);
-                        } else {
-                            copyBtn.textContent = '❌'; // Error
-                            setTimeout(() => {
-                                copyBtn.textContent = '📋'; // Reset icon
-                            }, 1500);
-                        }
-                    })
-                    .catch(err => {
-                        console.error('Failed to copy text: ', err);
-                        copyBtn.textContent = '❌'; // Error
-                        setTimeout(() => {
-                            copyBtn.textContent = '📋'; // Reset icon
-                        }, 1500);
-                    });
-            } else {
-                console.warn('No content found to copy in LLM block:', llmBlock);
-                copyBtn.textContent = '❓'; // No content
-                setTimeout(() => {
-                    copyBtn.textContent = '📋'; // Reset icon
-                }, 1500);
-            }
-        }
-    }
-});
-
-// Timezone conversion functionality
-(function() {
-    const TIMEZONE_KEY = 'chim_logs_timezone';
-    const UTC_MODE = 'utc';
-    const LOCAL_MODE = 'local';
-    
-    // Get current timezone preference from localStorage (default: UTC)
-    function getTimezoneMode() {
-        return localStorage.getItem(TIMEZONE_KEY) || UTC_MODE;
-    }
-    
-    // Save timezone preference to localStorage
-    function setTimezoneMode(mode) {
-        localStorage.setItem(TIMEZONE_KEY, mode);
-    }
-    
-    // Convert ISO 8601 timestamp to local time string
-    function toLocalTime(isoString) {
-        try {
-            const date = new Date(isoString);
-            if (isNaN(date.getTime())) {
-                return isoString; // Return original if parsing fails
-            }
-            // Format as: YYYY-MM-DD HH:MM:SS (local timezone)
-            const year = date.getFullYear();
-            const month = String(date.getMonth() + 1).padStart(2, '0');
-            const day = String(date.getDate()).padStart(2, '0');
-            const hours = String(date.getHours()).padStart(2, '0');
-            const minutes = String(date.getMinutes()).padStart(2, '0');
-            const seconds = String(date.getSeconds()).padStart(2, '0');
-            const tzOffset = -date.getTimezoneOffset();
-            const tzHours = Math.floor(Math.abs(tzOffset) / 60);
-            const tzMinutes = Math.abs(tzOffset) % 60;
-            const tzSign = tzOffset >= 0 ? '+' : '-';
-            const tzString = `${tzSign}${String(tzHours).padStart(2, '0')}:${String(tzMinutes).padStart(2, '0')}`;
-            return `${year}-${month}-${day} ${hours}:${minutes}:${seconds} ${tzString}`;
-        } catch (e) {
-            return isoString;
-        }
-    }
-    
-    // Convert local time string back to UTC ISO 8601
-    function toUTC(isoString) {
-        try {
-            const date = new Date(isoString);
-            if (isNaN(date.getTime())) {
-                return isoString;
-            }
-            // Return ISO 8601 format in UTC
-            return date.toISOString();
-        } catch (e) {
-            return isoString;
-        }
-    }
-    
-    // Format UTC timestamp (YYYY-MM-DD HH:MM:SS format)
-    function formatUTCTimestamp(isoString) {
-        try {
-            const date = new Date(isoString);
-            if (isNaN(date.getTime())) {
-                return isoString;
-            }
-            const year = date.getUTCFullYear();
-            const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-            const day = String(date.getUTCDate()).padStart(2, '0');
-            const hours = String(date.getUTCHours()).padStart(2, '0');
-            const minutes = String(date.getUTCMinutes()).padStart(2, '0');
-            const seconds = String(date.getUTCSeconds()).padStart(2, '0');
-            return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-        } catch (e) {
-            return isoString;
-        }
-    }
-    
-    // Store original timestamp text for restoration
-    const originalTimestamps = new Map();
-    
-    // Convert all timestamps on the page
-    function convertTimestamps(toLocal) {
-        // Handle all timestamps with data-utc attribute (database errors, regular logs, Apache logs)
-        document.querySelectorAll('.timestamp[data-utc]').forEach(el => {
-            const utcValue = el.getAttribute('data-utc');
-            const timezoneLabel = el.getAttribute('data-timezone-label') || '';
-            
-            // Store original text if not already stored
-            if (!originalTimestamps.has(el)) {
-                originalTimestamps.set(el, el.textContent);
-            }
-            
-            if (toLocal) {
-                const localTime = toLocalTime(utcValue);
-                // Only add (Local) label if it was a database error (has timezone-label attribute)
-                if (timezoneLabel) {
-                    el.textContent = localTime + ' (Local)';
-                } else {
-                    el.textContent = localTime;
-                }
-            } else {
-                // Restore original timestamp text
-                el.textContent = originalTimestamps.get(el);
-            }
-        });
-        
-        // Handle LLM block timestamps (time-value spans)
-        document.querySelectorAll('.time-value[data-utc]').forEach(el => {
-            const utcValue = el.getAttribute('data-utc');
-            
-            // Store original text if not already stored
-            if (!originalTimestamps.has(el)) {
-                originalTimestamps.set(el, el.textContent);
-            }
-            
-            if (toLocal) {
-                const localTime = toLocalTime(utcValue);
-                el.textContent = localTime;
-            } else {
-                // Restore original ISO 8601 format
-                el.textContent = originalTimestamps.get(el);
-            }
-        });
-    }
-    
-    // Expose convertTimestamps globally for refresh functionality
-    window.convertTimestamps = convertTimestamps;
-    
-    // Initialize timezone toggle
-    document.addEventListener('DOMContentLoaded', function() {
-        const timezoneToggle = document.getElementById('timezoneToggle');
-        if (!timezoneToggle) return;
-        
-        // Set initial state
-        const currentMode = getTimezoneMode();
-        const isLocal = currentMode === LOCAL_MODE;
-        
-        // Update button text
-        timezoneToggle.textContent = isLocal ? 'Timezone: Local' : 'Timezone: UTC';
-        if (isLocal) {
-            timezoneToggle.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="margin-right:6px;"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71V3.5z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16zm7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0z"/></svg>Timezone: Local';
-        }
-        
-        // Store original timestamps before any conversion
-        document.querySelectorAll('.timestamp[data-utc], .time-value[data-utc]').forEach(el => {
-            if (!originalTimestamps.has(el)) {
-                originalTimestamps.set(el, el.textContent);
-            }
-        });
-        
-        // Convert timestamps on initial load if needed
-        if (isLocal) {
-            convertTimestamps(true);
-        }
-        
-        // Handle toggle click
-        timezoneToggle.addEventListener('click', function() {
-            const currentMode = getTimezoneMode();
-            const newMode = currentMode === UTC_MODE ? LOCAL_MODE : UTC_MODE;
-            const toLocal = newMode === LOCAL_MODE;
-            
-            setTimezoneMode(newMode);
-            convertTimestamps(toLocal);
-            
-            // Update button text
-            if (toLocal) {
-                this.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="margin-right:6px;"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71V3.5z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16zm7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0z"/></svg>Timezone: Local';
-            } else {
-                this.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="margin-right:6px;"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71V3.5z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16zm7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0z"/></svg>Timezone: UTC';
-            }
-        });
-        
-        // Re-convert timestamps when modals are opened (in case they were updated)
-        const originalOpenModal = window.openModal;
-        if (typeof originalOpenModal === 'function') {
-            window.openModal = function(modalId, sourceId) {
-                originalOpenModal(modalId, sourceId);
-                const currentMode = getTimezoneMode();
-                if (currentMode === LOCAL_MODE) {
-                    setTimeout(() => {
-                        if (typeof window.convertTimestamps === 'function') {
-                            window.convertTimestamps(true);
-                        }
-                    }, 100);
-                }
-            };
-        }
-    });
-})();
-
-// Log Level Filtering System
-(function() {
-    const STORAGE_KEY_PREFIX = 'logLevelFilters_';
-    
-    // Initialize filter counts and set up listeners
-    function initializeLogFilters() {
-        // Get all unique container IDs from filter checkboxes
-        const containers = new Set();
-        document.querySelectorAll('.level-filter').forEach(checkbox => {
-            containers.add(checkbox.dataset.container);
-        });
-        
-        // Initialize each container
-        containers.forEach(containerId => {
-            updateLogCounts(containerId);
-            loadFilterPreferences(containerId);
-            applyFilters(containerId);
-        });
-        
-        // Set up event listeners for all filter checkboxes
-        document.querySelectorAll('.level-filter').forEach(checkbox => {
-            checkbox.addEventListener('change', function() {
-                const containerId = this.dataset.container;
-                applyFilters(containerId);
-                saveFilterPreferences(containerId);
-            });
-        });
-    }
-    
-    // Count log entries by level and update badges
-    function updateLogCounts(containerId) {
-        const container = document.getElementById(containerId + 'Container');
-        if (!container) return;
-        
-        const counts = {
-            error: 0,
-            warn: 0,
-            warning: 0,
-            notice: 0,
-            info: 0,
-            debug: 0,
-            trace: 0
-        };
-        
-        // Count entries
-        container.querySelectorAll('.log-entry[data-level]').forEach(entry => {
-            const level = entry.dataset.level.toLowerCase();
-            if (counts.hasOwnProperty(level)) {
-                counts[level]++;
-            }
-        });
-        
-        // Combine warn and warning counts
-        counts.warn += counts.warning;
-        
-        // Update count displays
-        Object.keys(counts).forEach(level => {
-            if (level !== 'warning') { // Skip warning as it's combined with warn
-                const countEl = document.getElementById(`${containerId}-${level}-count`);
-                if (countEl) {
-                    countEl.textContent = counts[level];
-                }
-            }
-        });
-    }
-    
-    // Apply filters based on checkbox states
-    function applyFilters(containerId) {
-        const container = document.getElementById(containerId + 'Container');
-        if (!container) return;
-        
-        // Get enabled levels
-        const enabledLevels = new Set();
-        document.querySelectorAll(`.level-filter[data-container="${containerId}"]`).forEach(checkbox => {
-            if (checkbox.checked) {
-                enabledLevels.add(checkbox.dataset.level.toLowerCase());
-            }
-        });
-        
-        // Apply filters to log entries
-        let visibleCount = 0;
-        container.querySelectorAll('.log-entry[data-level]').forEach(entry => {
-            const level = entry.dataset.level.toLowerCase();
-            // Handle both 'warn' and 'warning' levels
-            const shouldShow = enabledLevels.has(level) || 
-                             (level === 'warning' && enabledLevels.has('warn'));
-            
-            if (shouldShow) {
-                entry.classList.remove('hidden-by-filter');
-                visibleCount++;
-            } else {
-                entry.classList.add('hidden-by-filter');
-            }
-        });
-        
-        // Show "no results" message if all entries are filtered out
-        const existingMessage = container.querySelector('.no-filter-results');
-        if (visibleCount === 0 && container.querySelectorAll('.log-entry[data-level]').length > 0) {
-            if (!existingMessage) {
-                const message = document.createElement('p');
-                message.className = 'no-filter-results info-message';
-                message.style.cssText = 'color: #888; padding: 20px; text-align: center;';
-                message.textContent = 'No log entries match the selected filters.';
-                container.appendChild(message);
-            }
-        } else if (existingMessage) {
-            existingMessage.remove();
-        }
-    }
-    
-    // Save filter preferences to localStorage
-    function saveFilterPreferences(containerId) {
-        const preferences = {};
-        document.querySelectorAll(`.level-filter[data-container="${containerId}"]`).forEach(checkbox => {
-            preferences[checkbox.dataset.level] = checkbox.checked;
-        });
-        localStorage.setItem(STORAGE_KEY_PREFIX + containerId, JSON.stringify(preferences));
-    }
-    
-    // Load filter preferences from localStorage
-    function loadFilterPreferences(containerId) {
-        const stored = localStorage.getItem(STORAGE_KEY_PREFIX + containerId);
-        if (!stored) return;
-        
-        try {
-            const preferences = JSON.parse(stored);
-            document.querySelectorAll(`.level-filter[data-container="${containerId}"]`).forEach(checkbox => {
-                const level = checkbox.dataset.level;
-                if (preferences.hasOwnProperty(level)) {
-                    checkbox.checked = preferences[level];
-                }
-            });
-        } catch (e) {
-            console.error('Failed to load filter preferences:', e);
-        }
-    }
-    
-    // Global functions for select all/none buttons
-    window.selectAllLevels = function(containerId) {
-        document.querySelectorAll(`.level-filter[data-container="${containerId}"]`).forEach(checkbox => {
-            checkbox.checked = true;
-        });
-        applyFilters(containerId);
-        saveFilterPreferences(containerId);
-    };
-    
-    window.selectNoLevels = function(containerId) {
-        document.querySelectorAll(`.level-filter[data-container="${containerId}"]`).forEach(checkbox => {
-            checkbox.checked = false;
-        });
-        applyFilters(containerId);
-        saveFilterPreferences(containerId);
-    };
-    
-    // Initialize on DOM ready
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initializeLogFilters);
-    } else {
-        initializeLogFilters();
-    }
-})();
-</script>
-
-<!-- Ask Kagrenac embedded panel -->
-<script>
-(function() {
-    const mcpServerUrl = 'http://<?php echo htmlspecialchars($mcpHost, ENT_QUOTES, 'UTF-8'); ?>:3100';
-    const configApiUrl = '<?php echo $webRoot; ?>/ui/api/chim_mcp_config.php';
-    const kagAvatarUrl = '<?php echo $webRoot; ?>/ui/images/metaphysics.png';
-    const sendBtn = document.getElementById('kagSendBtn');
-    const inputEl = document.getElementById('kagUserInput');
-    const historyEl = document.getElementById('kagChatHistory');
-    const connectorEl = document.getElementById('kagConnector');
-    const apiBadgeEl = document.getElementById('kagApiBadge');
-    const modelEl = document.getElementById('kagModel');
-    const maxRoundsEl = document.getElementById('kagMaxRounds');
-    const systemPromptEl = document.getElementById('kagSystemPrompt');
-    const saveSettingsBtn = document.getElementById('kagSaveSettingsBtn');
-    const reloadSettingsBtn = document.getElementById('kagReloadSettingsBtn');
-    const toggleSettingsBtn = document.getElementById('kagToggleSettingsBtn');
-    const settingsContainer = document.querySelector('.kagrenac-settings');
-    const processingHintEl = document.getElementById('kagProcessingHint');
-
-    if (!sendBtn || !inputEl || !historyEl) {
-        return;
-    }
-
-    let isSending = false;
-    let thinkingRow = null;
-
-    function addMessage(role, text) {
-        const row = document.createElement('div');
-        row.className = 'kag-msg-row ' + role;
-
-        if (role === 'assistant') {
-            const avatar = document.createElement('img');
-            avatar.className = 'kag-avatar';
-            avatar.src = kagAvatarUrl;
-            avatar.alt = 'Kagrenac';
-            row.appendChild(avatar);
-        }
-
-        const msg = document.createElement('div');
-        msg.className = 'kag-msg ' + role;
-        const body = document.createElement('div');
-        body.textContent = text;
-        msg.appendChild(body);
-
-        const meta = document.createElement('div');
-        meta.className = 'kag-msg-meta';
-        meta.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        msg.appendChild(meta);
-
-        row.appendChild(msg);
-        historyEl.appendChild(row);
-        historyEl.scrollTop = historyEl.scrollHeight;
-    }
-
-    function setSendingState(sending) {
-        isSending = sending;
-        sendBtn.disabled = sending;
-        inputEl.disabled = sending;
-        sendBtn.textContent = sending ? 'Processing...' : 'Send';
-        if (processingHintEl) {
-            processingHintEl.classList.toggle('active', sending);
-        }
-        if (sending) {
-            showThinkingMessage();
-        } else {
-            hideThinkingMessage();
-        }
-    }
-
-    function showThinkingMessage() {
-        if (thinkingRow) {
-            return;
-        }
-
-        const row = document.createElement('div');
-        row.className = 'kag-msg-row assistant thinking';
-
-        const avatar = document.createElement('img');
-        avatar.className = 'kag-avatar';
-        avatar.src = kagAvatarUrl;
-        avatar.alt = 'Kagrenac';
-        row.appendChild(avatar);
-
-        const msg = document.createElement('div');
-        msg.className = 'kag-msg assistant';
-
-        const body = document.createElement('div');
-        body.textContent = 'Kagrenac is calibrating tonal resonators';
-
-        const dots = document.createElement('span');
-        dots.className = 'kag-typing-dots';
-        dots.innerHTML = '<span></span><span></span><span></span>';
-        body.appendChild(dots);
-        msg.appendChild(body);
-
-        row.appendChild(msg);
-        historyEl.appendChild(row);
-        historyEl.scrollTop = historyEl.scrollHeight;
-        thinkingRow = row;
-    }
-
-    function hideThinkingMessage() {
-        if (!thinkingRow) {
-            return;
-        }
-        thinkingRow.remove();
-        thinkingRow = null;
-    }
-
-    async function loadApiBadges() {
-        if (!apiBadgeEl) {
-            return;
-        }
-        apiBadgeEl.innerHTML = '';
-        const placeholder = document.createElement('option');
-        placeholder.value = '';
-        placeholder.textContent = 'Select API Badge';
-        apiBadgeEl.appendChild(placeholder);
-
-        const response = await fetch(configApiUrl + '?badges=1');
-        const payload = await response.json();
-        if (!payload || !payload.success || !payload.data || !Array.isArray(payload.data.badges)) {
-            throw new Error('Failed to load API badges');
-        }
-
-        payload.data.badges.forEach((badge) => {
-            const option = document.createElement('option');
-            option.value = String(badge.id);
-            option.textContent = badge.label;
-            apiBadgeEl.appendChild(option);
-        });
-    }
-
-    async function loadConnectors() {
-        if (!connectorEl) {
-            return;
-        }
-        connectorEl.innerHTML = '';
-        const placeholder = document.createElement('option');
-        placeholder.value = '';
-        placeholder.textContent = 'Use MCP default / API Badge';
-        connectorEl.appendChild(placeholder);
-
-        const response = await fetch(configApiUrl + '?connectors=1');
-        const payload = await response.json();
-        if (!payload || !payload.success || !payload.data || !Array.isArray(payload.data.connectors)) {
-            throw new Error('Failed to load connectors');
-        }
-
-        payload.data.connectors.forEach((connector) => {
-            const option = document.createElement('option');
-            option.value = String(connector.id);
-            const service = connector.service ? String(connector.service).toUpperCase() : 'UNKNOWN';
-            const label = connector.label ? String(connector.label) : ('Connector #' + String(connector.id));
-            option.textContent = '[' + service + '] ' + label;
-            connectorEl.appendChild(option);
-        });
-    }
-
-    async function loadSettings() {
-        const response = await fetch(configApiUrl);
-        const payload = await response.json();
-        if (!payload || !payload.success || !payload.data) {
-            throw new Error('Failed to load MCP settings');
-        }
-        const cfg = payload.data;
-        if (connectorEl) {
-            connectorEl.value = cfg.llm_connector_id || '';
-        }
-        if (apiBadgeEl) {
-            apiBadgeEl.value = cfg.api_badge_id || '';
-        }
-        if (modelEl) {
-            modelEl.value = cfg.model || '';
-        }
-        if (maxRoundsEl) {
-            maxRoundsEl.value = cfg.max_tool_rounds || '10';
-        }
-        if (systemPromptEl) {
-            systemPromptEl.value = cfg.system_prompt || '';
-        }
-    }
-
-    async function saveSettings() {
-        const body = {
-            llm_connector_id: connectorEl ? connectorEl.value : '',
-            api_badge_id: apiBadgeEl ? apiBadgeEl.value : '',
-            model: modelEl ? modelEl.value.trim() : '',
-            max_tool_rounds: maxRoundsEl ? maxRoundsEl.value : '10',
-            system_prompt: systemPromptEl ? systemPromptEl.value : '',
-        };
-
-        const response = await fetch(configApiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-        });
-        const payload = await response.json();
-        if (!payload || !payload.success) {
-            throw new Error(payload && payload.error ? payload.error : 'Failed to save settings');
-        }
-    }
-
-    async function sendMessage() {
-        const content = inputEl.value.trim();
-        if (!content || isSending) {
-            return;
-        }
-
-        addMessage('user', content);
-        inputEl.value = '';
-        setSendingState(true);
-
-        try {
-            const response = await fetch(mcpServerUrl + '/chat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message: content }),
-            });
-
-            if (!response.ok) {
-                const text = await response.text();
-                throw new Error(text || ('MCP request failed (' + response.status + ')'));
-            }
-
-            const payload = await response.json();
-            const answer = payload && payload.response ? String(payload.response) : 'No response received.';
-            addMessage('assistant', answer);
-        } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown error';
-            addMessage('error', 'Error: ' + message);
-        } finally {
-            setSendingState(false);
-        }
-    }
-
-    sendBtn.addEventListener('click', sendMessage);
-    inputEl.addEventListener('keydown', function(event) {
-        if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault();
-            sendMessage();
+        const openMenu = document.querySelector('[data-toolbar-menu].open');
+        if (openMenu) {
+            closeToolbarMenu(openMenu, true);
         }
     });
 
-    if (saveSettingsBtn) {
-        saveSettingsBtn.addEventListener('click', async function() {
-            try {
-                await saveSettings();
-                addMessage('assistant', 'Settings saved.');
-            } catch (error) {
-                const message = error instanceof Error ? error.message : 'Unknown error';
-                addMessage('error', 'Error saving settings: ' + message);
-            }
+    document.querySelectorAll('.tab-refresh-button').forEach((refreshBtn) => {
+        refreshBtn.addEventListener('click', () => {
+            loadLogPanel(true);
         });
-    }
+    });
 
-    if (reloadSettingsBtn) {
-        reloadSettingsBtn.addEventListener('click', async function() {
-            try {
-                await loadConnectors();
-                await loadApiBadges();
-                await loadSettings();
-                addMessage('assistant', 'Settings reloaded.');
-            } catch (error) {
-                const message = error instanceof Error ? error.message : 'Unknown error';
-                addMessage('error', 'Error loading settings: ' + message);
-            }
+    document.querySelectorAll('.tab-download-button').forEach((downloadBtn) => {
+        downloadBtn.addEventListener('click', () => {
+            downloadPanelLogs();
         });
-    }
+    });
 
-    if (toggleSettingsBtn && settingsContainer) {
-        toggleSettingsBtn.addEventListener('click', function() {
-            settingsContainer.classList.toggle('hidden');
-            toggleSettingsBtn.textContent = settingsContainer.classList.contains('hidden') ? 'Settings' : 'Hide';
-        });
-    }
-
-    (async function initKagrenacPanel() {
-        addMessage('assistant', 'Ask Kagrenac is ready. I can inspect logs, MCP config, and HerikaServer files.');
-        try {
-            await loadConnectors();
-            await loadApiBadges();
-            await loadSettings();
-        } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown error';
-            addMessage('error', 'Settings unavailable: ' + message);
+    document.querySelectorAll('[data-toolbar-menu]').forEach((menu) => {
+        const toggle = menu.querySelector('.toolbar-menu-toggle');
+        const menuPanel = menu.querySelector('.toolbar-menu-panel');
+        if (!toggle || !menuPanel) {
+            return;
         }
-    })();
+
+        toggle.addEventListener('click', () => {
+            if (menu.classList.contains('open')) {
+                closeToolbarMenu(menu, false);
+            } else {
+                openToolbarMenu(menu);
+            }
+        });
+
+        toggle.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                openToolbarMenu(menu);
+            }
+        });
+
+        menuPanel.addEventListener('keydown', (event) => {
+            const items = Array.from(menuPanel.querySelectorAll('.toolbar-menu-item'));
+            if (items.length === 0) {
+                return;
+            }
+            const current = items.indexOf(document.activeElement);
+            if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                items[(current + 1 + items.length) % items.length].focus();
+            } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                items[(current - 1 + items.length) % items.length].focus();
+            } else if (event.key === 'Home') {
+                event.preventDefault();
+                items[0].focus();
+            } else if (event.key === 'End') {
+                event.preventDefault();
+                items[items.length - 1].focus();
+            } else if (event.key === 'Tab') {
+                closeToolbarMenu(menu, false);
+            }
+        });
+
+        menuPanel.addEventListener('click', (event) => {
+            if (event.target && event.target.closest('.toolbar-menu-item')) {
+                closeToolbarMenu(menu, true);
+            }
+        });
+    });
+
+    document.addEventListener('click', (event) => {
+        const openMenu = document.querySelector('[data-toolbar-menu].open');
+        if (openMenu && !openMenu.contains(event.target)) {
+            closeToolbarMenu(openMenu, false);
+        }
+    });
+
+    document.querySelectorAll('.tab-timezone-button').forEach((timezoneBtn) => {
+        timezoneBtn.addEventListener('click', () => {
+            useLocalTime = !useLocalTime;
+            setTimezoneMode(useLocalTime ? LOCAL_MODE : UTC_MODE);
+            updateTimezoneToggleText();
+            convertTimestampElements(document);
+        });
+    });
+
+    updateTimezoneToggleText();
+
+    const loadingOverlay = document.getElementById('loadingOverlay');
+    loadLogPanel(false).finally(() => {
+        if (loadingOverlay) {
+            window.setTimeout(() => {
+                loadingOverlay.classList.remove('active');
+            }, 180);
+        }
+    });
 })();
 </script>
 
 <?php
-// Close database connection if it exists
-if (isset($conn)) {
-    pg_close($conn);
-}
-
-include(__DIR__.DIRECTORY_SEPARATOR."../tmpl/footer.html");
-
+include(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "tmpl" . DIRECTORY_SEPARATOR . "footer.html");
 $buffer = ob_get_contents();
 ob_end_clean();
-$title = $TITLE;
-$buffer = preg_replace('/(<title>)(.*?)(<\/title>)/i', '$1' . $title . '$3', $buffer);
+$buffer = preg_replace('/(<title>)(.*?)(<\/title>)/i', '$1' . $TITLE . '$3', $buffer);
 echo $buffer;
-?>
-</body>
-</html>
