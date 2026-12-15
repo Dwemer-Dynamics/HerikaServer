@@ -275,29 +275,12 @@ if (!function_exists('chimRelationshipFutureClearQuery')) {
     }
 }
 
-if (!function_exists('chimLastSaveGameTS')) {
-    // Game time of the newest save on the current timeline (the newest infosave event). Falls back
-    // to the last known game time when no save has been logged.
-    function chimLastSaveGameTS()
-    {
-        if (isset($GLOBALS['db'])) {
-            $row = $GLOBALS['db']->fetchOne("SELECT MAX(gamets) AS g FROM eventlog WHERE type = 'infosave'");
-            $g = is_array($row) && is_numeric($row['g'] ?? null) ? (float) $row['g'] : 0;
-            if ($g > 0) {
-                return $g;
-            }
-        }
-        return function_exists('DataLastKnownGameTS') ? (float) DataLastKnownGameTS() : 0;
-    }
-}
-
 if (!function_exists('chimRelationshipTimelineStamp')) {
     // Relationship writes live on the game timeline. Snapshot whenever the durable relationship
     // state differs from the history row that restoreNPC would consider for this game timestamp.
     // Identical state is deduplicated without a real-time throttle, so a reconnect cannot restore
     // a recent-but-stale snapshot. Loading an older save still excludes future relationship state.
-    // $gamets overrides the stamp; editor saves pass the last save's game time.
-    function chimRelationshipTimelineStamp($npcId, $gamets = null)
+    function chimRelationshipTimelineStamp($npcId)
     {
         try {
             $npcId = (int) $npcId;
@@ -305,9 +288,7 @@ if (!function_exists('chimRelationshipTimelineStamp')) {
                 return false;
             }
             $g = 0;
-            if (is_numeric($gamets) && (float) $gamets > 0) {
-                $g = (float) $gamets;
-            } elseif (isset($GLOBALS['gameRequest'][2]) && is_numeric($GLOBALS['gameRequest'][2])) {
+            if (isset($GLOBALS['gameRequest'][2]) && is_numeric($GLOBALS['gameRequest'][2])) {
                 $g = (float) $GLOBALS['gameRequest'][2];
             } elseif (function_exists('DataLastKnownGameTS')) {
                 $g = (float) DataLastKnownGameTS();
@@ -1657,7 +1638,16 @@ FROM restore
             }
         }
 
-        // background_life_enabled is left as restored from history (or as-is for locked profiles).
+        $bglife_q="UPDATE public.core_npc_master
+        SET extended_data = jsonb_set(
+            extended_data,
+            '{background_life_enabled}',   -- JSON path
+            'false'::jsonb,                -- new value
+            true                           -- create if missing (optional)
+        )
+        WHERE (extended_data ->> 'background_life_enabled')::boolean = true";
+
+        $GLOBALS["db"]->execQuery($bglife_q);
 
         // Clear the background_life_last_updated timestamp for NPCs that were restored from history,
         //  so that they can be re-evaluated for background life generation.

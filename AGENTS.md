@@ -22,11 +22,10 @@
 
 - Read [lib/playthrough_policy.php](lib/playthrough_policy.php) before changing capture, restore, fresh starts or table comments. It is the authoritative table list; do not maintain a second list or fixed table count here.
 - `pts_table_policy()` classifies tables as `playthrough`, `global`, `mixed` or `infrastructure`. `pts_playthrough_tables()` selects playthrough and mixed tables.
-- `live_rows` lists playthrough tables whose rows stay live: currently `audit_request` (request logs). Saves, downloads and private upgrade copies keep the empty table and its ID counter, but no rows, so the saved table set and policy version are unchanged. Restore, New playthrough and activation never replace or empty its live rows, including when a legacy save holds rows. `pts_live_row_tables_sql()` installs the same list as `chim_meta.playthrough_live_row_tables()`, and `pts_ensure_functions()` refreshes the SQL API when the installed list differs. These tables carry no backed-up comment. Retention cleanup of the live table is unchanged.
 - Global tables remain live across saves and new playthroughs. These include credentials, connectors, reusable profiles/presets, import rules, prompts/actions and the explicitly listed shared libraries. Global means excluded from switching, not read-only.
 - `conf_opts` and `general_settings` are mixed: only gameplay rows travel with a save. Use `is_global_setting()` in [lib/playthrough_selection.sql](lib/playthrough_selection.sql); do not capture or replace these tables wholesale. Player identity, party and gameplay timestamps must not become global.
 - `database_versioning` stays live; migration metadata belongs in the save manifest. Unknown/plugin tables are unmanaged: never auto-enrol them or clear them just because they exist in `public`.
-- Selected public tables, other than `live_rows` tables, have exactly `Playthrough Manager Backed Up` as their PostgreSQL table comment. Excluded public tables have a NULL/blank comment. Comments describe the policy; they do not control capture.
+- Selected public tables have exactly `Playthrough Manager Backed Up` as their PostgreSQL table comment. Excluded public tables have a NULL/blank comment. Comments describe the policy; they do not control capture.
 - [debug/db_updates.php](debug/db_updates.php) calls `pts_update_playthrough_policy()` to synchronise comments idempotently. Change the policy and update path together rather than applying a one-off database label.
 
 ### HerikaServer specifics
@@ -94,26 +93,3 @@
 `DYNAMIC_PROFILE_CLOCK` and `DYNAMIC_PROFILE_STATE_*` in `conf_opts` are playthrough data, as are explicit manual requests under `DYNAMIC_PROFILE_MANUAL_*`. Reusable profile policy stays global. Eventlog's `dynamic_profile_pending` flag lets the worker account delivered, relevant events before age cleanup; old restored rows start accounted. Combat barks remain context but do not count toward the trigger.
 
 The worker visits all known eligible NPCs, accounts at most 200 events per pass, and generates for at most one NPC per pass. It respects profile/NPC disables, locks, selected fields and the interaction switch. Failed attempts consume cooldown only. Generated fields, recovery history and progress commit together after checking the timeline and current profile. Legacy client timer batches are ignored; manual actions use the explicit manual route.
-
-## Testing budget and shared test resources
-
-These rules keep one change from blocking every other change on the same machine.
-
-- **Targeted checks while working.** Lint the changed files and run only the tests for the
-  code you touched, plus the quick smoke checks. Do not run the full test suite for each
-  change on a development machine; the full suite runs in CI on the pull request.
-- **Time budget.** No test or build command runs longer than 10 minutes. Wrap long runs in
-  `timeout` (for example `timeout 10m <command>`), run them in the background, and stop and
-  report if they run over. Never wait on an overrun because someone said to let it finish.
-- **No full base-versus-branch comparisons.** If a test fails, rerun only the failing tests
-  on the base branch to see whether the failure is new.
-- **Own test database.** Use a test database only your run uses, created for the run and
-  dropped afterwards. Never test against the live database or the live PostgreSQL port.
-- **Shared locks have a lease.** When a shared test lock cannot be avoided, take it only for
-  the command that needs it, cap that command with `timeout` (at most 15 minutes), and never
-  hold it while idle, reviewing or waiting for something else.
-- **Clean up before handing off.** Stop every server, worker or watcher you started, drop
-  your test databases, release locks, and say so in the report.
-- **Keep the suite small.** Add a test only for a real regression or high-risk behaviour that
-  cannot be checked another way. Prefer removing duplicate or implementation-detail tests to
-  adding more. Mark slow tests and leave them out of the default run.

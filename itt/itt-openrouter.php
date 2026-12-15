@@ -41,14 +41,8 @@ function itt($file,$hints)
         'X-Title: CHIM'
     ];
 
-    // OpenRouter retired google/gemini-2.5-flash; reroute only that ID (and a blank model) to the current default.
-    $ittModel = trim((string)($GLOBALS["ITT"]["openrouter"]["model"] ?? ''));
-    if ($ittModel === '' || $ittModel === 'google/gemini-2.5-flash') {
-        $ittModel = 'google/gemini-3.5-flash-lite';
-    }
-
     $payload = array(
-        "model" => $ittModel,
+        "model" => ($GLOBALS["ITT"]["openrouter"]["model"] ?? 'google/gemini-2.5-flash'),
         "temperature" => 0.0,
         "messages" => array(
             array(
