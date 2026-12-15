@@ -567,26 +567,27 @@ function restoreChimDatabaseFromFile(string $sqlPath, bool $keepLocalSettings, s
     }
     $queries = [];
     foreach (pg_fetch_all_columns($schemaResult, 0) as $schemaName) {
-        $queries[] = "DROP SCHEMA IF EXISTS " . pg_escape_identifier($conn, $schemaName) . " CASCADE";
+        $queries[] = "DROP SCHEMA IF EXISTS " . pg_escape_identifier($conn, $schemaName) . " CASCADE;";
     }
     pg_free_result($schemaResult);
-    $queries[] = "CREATE SCHEMA public";
+    $queries[] = "CREATE SCHEMA public;";
 
-    foreach ($queries as $query) {
-        if (!@pg_query($conn, $query)) {
-            $error = "<p><strong>Error:</strong> " . htmlspecialchars($query . ': ' . pg_last_error($conn)) . "</p>";
-            pg_close($conn);
-            return $error;
-        }
+    // The schema drops and the dump run in one transaction, so a failed restore leaves the database unchanged.
+    $dropFile = tempnam(sys_get_temp_dir(), 'chim-restore-');
+    if ($dropFile === false || file_put_contents($dropFile, implode("\n", $queries) . "\n") === false) {
+        pg_close($conn);
+        return "<p><strong>Error:</strong> Could not prepare the restore. Nothing was changed.</p>";
     }
 
     $psqlOutput = '';
-    if (!runPsql('-q -f ' . escapeshellarg($sqlPath), $host, $port, $username, $password, $dbname, $psqlOutput)) {
+    $restored = runPsql('-q --single-transaction -f ' . escapeshellarg($dropFile) . ' -f ' . escapeshellarg($sqlPath), $host, $port, $username, $password, $dbname, $psqlOutput);
+    @unlink($dropFile);
+    if (!$restored) {
         pg_close($conn);
         if (strlen($psqlOutput) > 4000) {
             $psqlOutput = "...\n" . substr($psqlOutput, -4000);
         }
-        return "<p><strong>Error:</strong> The CHIM database restore stopped at the first error. The database may be incomplete; restore a working backup before playing.</p><pre>" . htmlspecialchars($psqlOutput) . "</pre>";
+        return "<p><strong>Error:</strong> The CHIM database restore failed and was rolled back. Nothing was changed.</p><pre>" . htmlspecialchars($psqlOutput) . "</pre>";
     }
 
     if ($localSettings) {
