@@ -72,7 +72,14 @@ if ($ptmFragment) {
 // CHIM database tools live on this server; whole-server backups live in the Distro Database Manager.
 // The Database tab of this server's Control Panel embeds ui/import_db.php.
 $ptmDatabaseToolsUrl = $webRoot . '/ui/control_panel.php?tab=dbmgr';
-$ptmDistroDatabaseManagerUrl = '/Dwemer-Dashboard/data_manager.php';
+// Link to the Distro Database Manager only when it is installed next to this server.
+$ptmDistroDashboardRoot = preg_replace('#/HerikaServer$#', '/Dwemer-Dashboard', $webRoot);
+if (!is_string($ptmDistroDashboardRoot) || trim($ptmDistroDashboardRoot) === '' || $ptmDistroDashboardRoot === $webRoot) {
+    $ptmDistroDashboardRoot = '/Dwemer-Dashboard';
+}
+$ptmDistroDatabaseManagerUrl = is_file(dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Dwemer-Dashboard' . DIRECTORY_SEPARATOR . 'data_manager.php')
+    ? rtrim($ptmDistroDashboardRoot, '/') . '/data_manager.php'
+    : null;
 
 // DB connection details (aligned with import_db.php)
 $host = 'localhost';
@@ -713,10 +720,12 @@ $csrfField = '<input type="hidden" name="csrf_token" value="'.h($csrfToken).'">'
 
     <div class="content-section full-width-section">
         <div class="help-text" style="margin-top: 12px;">
-            For CHIM database repairs and resets, use the
+            For CHIM database backups, repairs and resets, use the
             <a href="<?php echo htmlspecialchars($ptmDatabaseToolsUrl, ENT_QUOTES, 'UTF-8'); ?>" target="_top" style="color:#ffb862;">Database tools</a>.
+            <?php if ($ptmDistroDatabaseManagerUrl !== null): ?>
             For whole-server backups and restores, use the
             <a href="<?php echo htmlspecialchars($ptmDistroDatabaseManagerUrl, ENT_QUOTES, 'UTF-8'); ?>" target="_top" style="color:#ffb862;">Distro Database Manager</a>.
+            <?php endif; ?>
             To remove old logs and extra automatic saves, use the <a href="#retention-section" style="color:#ffb862;">Cleanup</a> panel below.
         </div>
     </div>

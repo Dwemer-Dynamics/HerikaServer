@@ -60,6 +60,15 @@ $password = 'dwemer';
 // Initialize message variable
 $message = '';
 
+// Whole-server backups live in the Distro Database Manager; link to it only when it is installed next to this server.
+$distroDashboardRoot = preg_replace('#/HerikaServer$#', '/Dwemer-Dashboard', $webRoot);
+if (!is_string($distroDashboardRoot) || trim($distroDashboardRoot) === '' || $distroDashboardRoot === $webRoot) {
+    $distroDashboardRoot = '/Dwemer-Dashboard';
+}
+$distroDatabaseManagerUrl = is_file(dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Dwemer-Dashboard' . DIRECTORY_SEPARATOR . 'data_manager.php')
+    ? rtrim($distroDashboardRoot, '/') . '/data_manager.php'
+    : null;
+
 // Every POST on this page changes the database, so each one must carry this page's token.
 if (empty($_SESSION['import_db_csrf'])) {
     $_SESSION['import_db_csrf'] = bin2hex(random_bytes(32));
@@ -525,6 +534,179 @@ function runPhpScriptAndCapture(string $scriptPath, string &$outputText = ''): b
     return false;
 }
 
+// CHIM database backups (CHIM only). lib/automatic_backup.php writes the automatic ones on server startup.
+require_once($rootPath . "lib" . DIRECTORY_SEPARATOR . "automatic_backup.php");
+$autoBackup = new AutomaticBackup();
+
+// Returns the full path of a listed automatic backup, or null for any name that is not in the list.
+function autoBackupPath(AutomaticBackup $autoBackup, string $filename): ?string {
+    foreach ($autoBackup->getBackups() as $backup) {
+        if ($backup['filename'] === $filename && is_file($backup['filepath'])) {
+            return $backup['filepath'];
+        }
+    }
+    return null;
+}
+
+// Replaces the CHIM database with an SQL file. On success it sends the browser home and exits; on failure it returns the error HTML.
+function restoreChimDatabaseFromFile(string $sqlPath, bool $resetChimMeta, string $successText, string $webRoot, string $host, string $port, string $username, string $password, string $dbname, string $schema): string {
+    $conn = @pg_connect("host=$host port=$port dbname=$dbname user=$username password=$password");
+    if (!$conn) {
+        return "<p><strong>Error:</strong> Failed to connect to the CHIM database.</p>";
+    }
+
+    $queries = ["DROP SCHEMA IF EXISTS $schema CASCADE"];
+    if ($resetChimMeta) {
+        $queries[] = "DROP SCHEMA IF EXISTS chim_meta CASCADE";
+    }
+    $queries[] = "DROP EXTENSION IF EXISTS vector CASCADE";
+    $queries[] = "DROP EXTENSION IF EXISTS pg_trgm CASCADE";
+    $queries[] = "CREATE SCHEMA $schema";
+    if ($resetChimMeta) {
+        $queries[] = "CREATE SCHEMA chim_meta";
+    }
+    $queries[] = "CREATE EXTENSION vector";
+    $queries[] = "CREATE EXTENSION IF NOT EXISTS pg_trgm";
+
+    foreach ($queries as $query) {
+        if (!@pg_query($conn, $query)) {
+            $error = "<p><strong>Error:</strong> " . htmlspecialchars($query . ': ' . pg_last_error($conn)) . "</p>";
+            pg_close($conn);
+            return $error;
+        }
+    }
+    pg_close($conn);
+
+    $psqlCommand = "PGPASSWORD=" . escapeshellarg($password) . " psql -h " . escapeshellarg($host) . " -p " . escapeshellarg($port) . " -U " . escapeshellarg($username) . " -d " . escapeshellarg($dbname) . " -f " . escapeshellarg($sqlPath);
+    $output = [];
+    $returnVar = 0;
+    exec($psqlCommand, $output, $returnVar);
+    if ($returnVar !== 0) {
+        return "<p><strong>Error:</strong> Failed to restore the CHIM database.</p><pre>" . htmlspecialchars(implode("\n", $output)) . "</pre>";
+    }
+
+    $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES;
+    $home = json_encode($webRoot . '/ui/home.php', $jsonFlags);
+    $msg = json_encode($successText, $jsonFlags);
+    echo "<script type='text/javascript'>\n"
+        . "  try {\n"
+        . "    if (window.top && window.top !== window) {\n"
+        . "      window.top.postMessage({type:'toast', message: $msg}, '*');\n"
+        . "      setTimeout(function(){ window.top.location.href = $home; }, 1200);\n"
+        . "    } else {\n"
+        . "      alert($msg);\n"
+        . "      setTimeout(function(){ window.location.href = $home; }, 1200);\n"
+        . "    }\n"
+        . "  } catch(e) { window.location.href = $home; }\n"
+        . "</script>";
+    exit;
+}
+
+// Streams a backup file as a download and ends the request.
+function streamBackupDownload(string $path, string $downloadName): void {
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="' . $downloadName . '"');
+    header('Content-Length: ' . filesize($path));
+    header('Cache-Control: must-revalidate');
+    header('Pragma: public');
+    while (ob_get_level() > 0) { ob_end_clean(); }
+    $fh = fopen($path, 'rb');
+    if ($fh !== false) {
+        set_time_limit(0);
+        while (!feof($fh)) {
+            echo fread($fh, 8192);
+            flush();
+        }
+        fclose($fh);
+    }
+}
+
+// Download an automatic backup (read-only, so it stays a GET link).
+if (($_GET['action'] ?? '') === 'download_auto' && isset($_GET['filename'])) {
+    $backupPath = autoBackupPath($autoBackup, (string)$_GET['filename']);
+    if ($backupPath !== null) {
+        streamBackupDownload($backupPath, basename($backupPath));
+        exit();
+    }
+    $message = "<p><strong>Error:</strong> Backup file not found.</p>";
+}
+
+// Manual backup: dump the CHIM database and stream it as a download.
+if (($_GET['action'] ?? '') === 'backup') {
+    shell_exec('echo "localhost:5432:dwemer:dwemer:dwemer" > /tmp/.pgpass; chmod 600 /tmp/.pgpass');
+    $filename = "manual_backup_" . date("Y-m-d_H-i-s") . ".sql";
+    $backupFile = $rootPath . 'data/export_' . $filename;
+    $result = shell_exec("HOME=/tmp pg_dump -d dwemer -U dwemer -h localhost > " . escapeshellarg($backupFile) . " 2>&1");
+    $firstLine = is_file($backupFile) ? (string)file_get_contents($backupFile, false, null, 0, 100) : '';
+    if ($firstLine !== '' && strpos($firstLine, 'pg_dump: error:') === false && strpos($firstLine, 'FATAL:') === false) {
+        streamBackupDownload($backupFile, 'dwemer_backup_' . $filename);
+        unlink($backupFile);
+        exit();
+    }
+    $message = "<p><strong>Error:</strong> CHIM database backup failed.</p>";
+    $detail = $firstLine !== '' ? $firstLine : (string)$result;
+    if ($detail !== '') {
+        $message .= "<pre>" . htmlspecialchars(substr($detail, 0, 1000)) . "</pre>";
+    }
+    if (is_file($backupFile)) {
+        unlink($backupFile);
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'toggle_auto_enabled') {
+    try {
+        $db->execQuery("CREATE SCHEMA IF NOT EXISTS chim_meta");
+        $db->execQuery("CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
+        $row = $db->fetchOne("SELECT value FROM chim_meta.settings WHERE key='AUTOMATIC_DATABASE_BACKUPS'");
+        $enabled = is_array($row) && in_array(strtolower(trim((string)($row['value'] ?? ''))), ['true', '1', 'yes', 'on'], true);
+        $db->upsertRowOnConflict('chim_meta.settings', ['key' => 'AUTOMATIC_DATABASE_BACKUPS', 'value' => $enabled ? 'false' : 'true'], 'key');
+        $message = "<p><strong>CHIM automatic backups turned " . ($enabled ? 'off' : 'on') . ".</strong></p>";
+    } catch (Throwable $e) {
+        $message = "<p><strong>Error:</strong> " . htmlspecialchars($e->getMessage()) . "</p>";
+    }
+    redirectWithMessage($message);
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_auto_max') {
+    try {
+        $maxKeep = max(1, min(10, intval($_POST['auto_max'] ?? 5)));
+        $db->execQuery("CREATE SCHEMA IF NOT EXISTS chim_meta");
+        $db->execQuery("CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
+        $db->upsertRowOnConflict('chim_meta.settings', ['key' => 'AUTOMATIC_BACKUP_MAX_COUNT', 'value' => (string)$maxKeep], 'key');
+        $message = "<p><strong>CHIM automatic backups now keep up to {$maxKeep} files.</strong></p>";
+    } catch (Throwable $e) {
+        $message = "<p><strong>Error:</strong> " . htmlspecialchars($e->getMessage()) . "</p>";
+    }
+    redirectWithMessage($message);
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_auto') {
+    $filename = (string)($_POST['filename'] ?? '');
+    $message = autoBackupPath($autoBackup, $filename) !== null && $autoBackup->deleteBackup($filename)
+        ? "<p><strong>✅ Automatic backup deleted:</strong> " . htmlspecialchars($filename) . "</p>"
+        : "<p><strong>Error:</strong> Failed to delete backup file.</p>";
+    redirectWithMessage($message);
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'restore_auto') {
+    $backupPath = autoBackupPath($autoBackup, (string)($_POST['filename'] ?? ''));
+    $message = $backupPath === null
+        ? "<p><strong>Error:</strong> Invalid backup file specified.</p>"
+        : restoreChimDatabaseFromFile($backupPath, false, 'CHIM database restored from automatic backup.', $webRoot, $host, $port, $username, $password, $dbname, $schema);
+    redirectWithMessage($message);
+}
+
+// Restore a manual backup that was copied into ui/data/manualbackup (no PHP upload size limit).
+$manualBackupDir = __DIR__ . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'manualbackup' . DIRECTORY_SEPARATOR;
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'import_from_server') {
+    $fullPath = realpath($manualBackupDir . basename((string)($_POST['server_file'] ?? '')));
+    $baseDir = realpath($manualBackupDir);
+    $message = ($fullPath && $baseDir && strpos($fullPath, $baseDir . DIRECTORY_SEPARATOR) === 0 && strtolower(pathinfo($fullPath, PATHINFO_EXTENSION)) === 'sql' && is_file($fullPath))
+        ? restoreChimDatabaseFromFile($fullPath, true, 'CHIM database restored from server file.', $webRoot, $host, $port, $username, $password, $dbname, $schema)
+        : "<p><strong>Error:</strong> Invalid file selected or file does not exist.</p>";
+    redirectWithMessage($message);
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'repair_oghma_table') {
     try {
         $repair = repairOghmaTable($db);
@@ -602,7 +784,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reset
     try {
         $tablename = $_POST['tablename'] ?? '';
         if (!empty($tablename)) {
-            $db->execQuery("DELETE FROM public.database_versioning WHERE tablename = " . $db->quote($tablename));
+            $db->execQuery("DELETE FROM public.database_versioning WHERE tablename = " . $db->escapeLiteral($tablename));
             $message = "<p><strong>✅ Database version reset successfully!</strong></p>";
             $message .= "<p>Table: <strong>" . htmlspecialchars($tablename) . "</strong></p>";
             $message .= "<p>This update will be re-applied on the next server restart.</p>";
@@ -849,6 +1031,108 @@ if (!empty($_SESSION['import_db_flash'])) {
             overflow: auto;
         }
 
+        
+        /* Stats grid styling */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            margin: 15px 0;
+        }
+        
+        .stat-tile {
+            background: rgba(26, 26, 26, 0.8);
+            border: 1px solid #3a3a3a;
+            padding: 10px;
+            border-radius: 8px;
+            text-align: center;
+            transition: border-color 0.3s ease, box-shadow 0.3s ease;
+        }
+        
+        .stat-tile:hover {
+            border-color: rgba(242, 124, 17, 0.3);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        }
+        
+        .stat-tile h5 {
+            margin: 0 0 5px 0;
+            color: #f8f9fa;
+            font-size: 14px;
+        }
+        
+        .stat-value {
+            margin: 0;
+            font-size: 16px;
+            font-weight: bold;
+            color: #f8f9fa;
+        /* Backup list container */
+        .backup-list {
+            background: rgba(26, 26, 26, 0.8);
+            border: 1px solid #3a3a3a;
+            border-radius: 8px;
+            max-height: 300px;
+            overflow-y: auto;
+            padding: 0;
+            margin: 0;
+        }
+
+        .backup-item {
+            padding: 12px;
+            border-bottom: 1px solid #3a3a3a;
+            transition: all 0.3s ease;
+        }
+
+        .backup-item:hover {
+            background: rgba(42, 42, 42, 0.5);
+        }
+        
+        .backup-info {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            margin-bottom: 8px;
+        }
+        
+        .backup-details {
+            flex-grow: 1;
+            min-width: 0;
+        }
+        
+        .backup-filename {
+            font-weight: bold;
+            font-size: 13px;
+            margin-bottom: 4px;
+            word-break: break-all;
+            color: #f8f9fa;
+        }
+        
+        .backup-meta {
+            font-size: 11px;
+            color: #ccc;
+            display: flex;
+            justify-content: space-between;
+        }
+        
+        .backup-actions {
+            display: flex;
+            gap: 4px;
+            flex-wrap: wrap;
+        }
+        
+        .backup-btn {
+            color: white;
+            padding: 4px 8px;
+            border: none;
+            border-radius: 3px;
+            font-size: 11px;
+            cursor: pointer;
+            flex: 1;
+        }
+
+        .backup-actions form {
+            display: contents;
+        }
+
         /* Instruction box styling */
         .instruction-box {
             background: rgba(23, 101, 41, 0.1);
@@ -1000,6 +1284,20 @@ if (!empty($_SESSION['import_db_flash'])) {
     </style>
 </head>
 <body>
+    <!-- Restore Loading Overlay -->
+    <div id="importLoadingOverlay" class="loading-overlay">
+        <div class="loading-content">
+            <div class="loading-spinner"></div>
+            <div class="loading-text">Restoring CHIM Database...</div>
+            <div class="loading-bar-container">
+                <div class="loading-bar"></div>
+            </div>
+            <div class="loading-subtext">
+                This may take several minutes for large databases.<br>
+                Please do not close or refresh this page.
+            </div>
+        </div>
+    </div>
     <!-- Loading Overlay -->
     <div id="factoryResetOverlay" class="loading-overlay">
         <div class="loading-content">
@@ -1020,7 +1318,7 @@ if (!empty($_SESSION['import_db_flash'])) {
 <div class="indent5">
     <div class="page-header">
         <h1>Database</h1>
-        <div class="page-subtitle">Repair, reset and inspect the CHIM database.</div>
+        <div class="page-subtitle">Back up, restore, repair, reset and inspect the CHIM database.</div>
     </div>
 
     <?php
@@ -1034,15 +1332,16 @@ if (!empty($_SESSION['import_db_flash'])) {
     <!-- Main Grid Container -->
     <div class="grid-container">
 
-        <!-- Full backups live in the Distro Database Manager -->
+        <!-- Manual Backup Section (CHIM database only) -->
         <div class="card-tile">
             <div class="card-content">
-                <h3>📦 Backups &amp; Restore</h3>
-                <p>Full backups, automatic backups and restores for every mod are in the Distro Database Manager.</p>
+                <h3>📦 Manual Backup</h3>
+                <p>Download a backup of the CHIM database as an SQL file.</p>
+                <p style="color: #ccc; font-size: 14px;">CHIM only. Other mods' databases are not included.</p>
             </div>
             <div class="card-actions">
-                <a href="/Dwemer-Dashboard/data_manager.php" target="_top" class="button" style="background-color: #176529; color: white; width: 100%; text-align: center;">
-                    Open Distro Database Manager
+                <a href="?action=backup" class="button" style="background-color: #176529; color: white; width: 100%; text-align: center;">
+                    Create Backup
                 </a>
             </div>
         </div>
@@ -1092,6 +1391,172 @@ if (!empty($_SESSION['import_db_flash'])) {
                     </button>
                 </form>
             </div>
+        </div>
+
+    </div>
+
+    <!-- CHIM database backups (CHIM only) -->
+    <?php
+    $automaticBackups = $autoBackup->getBackups();
+    $totalBackupsSize = 0;
+    foreach ($automaticBackups as $backup) {
+        $totalBackupsSize += $backup['size'];
+    }
+    $currentMax = 5;
+    $autoEnabled = false;
+    try {
+        $rowEn = $db->fetchOne("SELECT value FROM chim_meta.settings WHERE key='AUTOMATIC_DATABASE_BACKUPS'");
+        if (is_array($rowEn) && isset($rowEn['value'])) {
+            $autoEnabled = in_array(strtolower(trim((string)$rowEn['value'])), ['true', '1', 'yes', 'on'], true);
+        }
+        $rowMax = $db->fetchOne("SELECT value FROM chim_meta.settings WHERE key='AUTOMATIC_BACKUP_MAX_COUNT'");
+        if (is_array($rowMax) && isset($rowMax['value'])) {
+            $v = intval($rowMax['value']);
+            if ($v >= 1 && $v <= 10) { $currentMax = $v; }
+        }
+    } catch (Throwable $e) {
+        // chim_meta.settings may not exist yet; the defaults apply.
+    }
+    if (!is_dir($manualBackupDir)) {
+        @mkdir($manualBackupDir, 0755, true);
+    }
+    $sqlFiles = glob($manualBackupDir . '*.sql') ?: [];
+    ?>
+    <div class="message" style="margin-bottom: 10px;">
+        <h3 style="margin-bottom: 6px;">💾 CHIM database backups (CHIM only)</h3>
+        <p style="margin: 0;">Whole-server backups of every mod are in the Distro Database Manager.<?php if ($distroDatabaseManagerUrl !== null): ?>
+            <a href="<?php echo htmlspecialchars($distroDatabaseManagerUrl, ENT_QUOTES, 'UTF-8'); ?>" target="_top" style="color: #ffb862;">Open Distro Database Manager</a>
+        <?php endif; ?></p>
+    </div>
+    <div class="grid-container" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));">
+
+        <!-- Automatic backups -->
+        <div class="message">
+            <h3>🤖 Automatic Backups</h3>
+            <p>CHIM backs up its database each time the server starts, keeping the newest <?php echo (int)$currentMax; ?> and deleting older ones.</p>
+
+            <div class="stats-grid">
+                <div class="stat-tile">
+                    <h5>Status</h5>
+                    <form method="post" style="margin:0;">
+                        <input type="hidden" name="action" value="toggle_auto_enabled">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                        <button type="submit" class="button" style="background-color: <?php echo ($autoEnabled ? '#176529' : '#6c757d'); ?>; color: #fff; padding: 6px 12px; font-size: 14px;">
+                            <?php echo ($autoEnabled ? '✅ On' : '❌ Off'); ?>
+                        </button>
+                    </form>
+                </div>
+
+                <div class="stat-tile">
+                    <h5>Available</h5>
+                    <form method="post" style="margin:0; display:flex; gap:6px; justify-content:center; align-items:center;">
+                        <input type="hidden" name="action" value="update_auto_max">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                        <span style="font-size: 16px; font-weight: bold; color: #f8f9fa;"><?php echo count($automaticBackups); ?> / </span>
+                        <select name="auto_max" aria-label="Automatic backups to keep" onchange="this.form.submit()">
+                            <?php for ($i = 1; $i <= 10; $i++): ?>
+                                <option value="<?php echo $i; ?>" <?php echo ((int)$currentMax === $i ? 'selected' : ''); ?>><?php echo $i; ?></option>
+                            <?php endfor; ?>
+                        </select>
+                    </form>
+                </div>
+
+                <div class="stat-tile">
+                    <h5>Total Size</h5>
+                    <p class="stat-value" style="color: #eaee05;">
+                        <?php echo AutomaticBackup::formatFileSize($totalBackupsSize); ?>
+                    </p>
+                </div>
+            </div>
+
+            <?php if (!empty($automaticBackups)): ?>
+                <div class="backup-list">
+                    <?php foreach ($automaticBackups as $index => $backup):
+                        $backupName = (string)$backup['filename'];
+                        $backupNameJs = htmlspecialchars(json_encode($backupName, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8');
+                    ?>
+                        <div class="backup-item" style="<?php echo $index === count($automaticBackups) - 1 ? 'border-bottom: none;' : ''; ?>">
+                            <div class="backup-info">
+                                <div class="backup-details">
+                                    <div class="backup-filename"><?php echo htmlspecialchars($backupName); ?></div>
+                                    <div class="backup-meta">
+                                        <span>📁 <?php echo AutomaticBackup::formatFileSize($backup['size']); ?></span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="backup-actions">
+                                <a href="?action=download_auto&amp;filename=<?php echo urlencode($backupName); ?>"
+                                   class="button backup-btn" style="background-color: #176529;"
+                                   title="Download backup file" aria-label="Download <?php echo htmlspecialchars($backupName); ?>">📥</a>
+                                <form method="post" onsubmit="if (!confirm('⚠️ RESTORE CHIM DATABASE\n\nRestore from: ' + <?php echo $backupNameJs; ?> + '\n\nThis will COMPLETELY REPLACE the CHIM database with this backup.\n\n❌ All current CHIM data will be lost!\n\nAre you absolutely sure you want to continue?')) { return false; } document.getElementById('importLoadingOverlay').classList.add('active'); return true;">
+                                    <input type="hidden" name="action" value="restore_auto">
+                                    <input type="hidden" name="filename" value="<?php echo htmlspecialchars($backupName); ?>">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                                    <button type="submit" class="button backup-btn" style="background-color: rgb(1 53 166 / 90%);"
+                                            title="Restore the CHIM database from this backup" aria-label="Restore <?php echo htmlspecialchars($backupName); ?>">🔄</button>
+                                </form>
+                                <form method="post" onsubmit="return confirm('⚠️ DELETE BACKUP\n\nDelete: ' + <?php echo $backupNameJs; ?> + '\n\nThis action cannot be undone!\n\nAre you sure you want to permanently delete this backup?');">
+                                    <input type="hidden" name="action" value="delete_auto">
+                                    <input type="hidden" name="filename" value="<?php echo htmlspecialchars($backupName); ?>">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                                    <button type="submit" class="button backup-btn" style="background-color: rgba(166, 53, 63, 0.9);"
+                                            title="Delete this backup file" aria-label="Delete <?php echo htmlspecialchars($backupName); ?>">🗑️</button>
+                                </form>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+            <?php else: ?>
+                <div class="empty-state">
+                    <div class="empty-state-icon">📂</div>
+                    <p style="margin: 0;">No automatic backups available yet.</p>
+                    <?php if ($autoEnabled): ?>
+                        <small style="color: #ffffff; display: block; margin-top: 8px;">Backups will be created on server restart.</small>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+        </div>
+
+        <!-- Restore a manual backup from the server folder -->
+        <div class="message">
+            <h3>📂 Restore Manual Backup</h3>
+            <p>Restore a CHIM database backup file from the server folder.</p>
+
+            <div class="instruction-box">
+                <h4 style="color: #4ade80; margin: 0 0 10px 0;">Instructions</h4>
+                <ol style="color: #f8f9fa; margin: 0; padding-left: 20px; font-size: 14px;">
+                    <li>Click [Open Server Folder] in CHIM.exe</li>
+                    <li>Navigate to: ui/data/manualbackup</li>
+                    <li>Copy your <code>backup.sql</code> backup file there</li>
+                    <li>Refresh this page, select the file below and click Import. Large files take a while, so do not refresh the page.</li>
+                </ol>
+                <p style="margin: 10px 0 0 0; font-size: 13px; color: #ccc;">This bypasses PHP upload limits and handles files of any size.</p>
+            </div>
+
+            <?php if (!empty($sqlFiles)): ?>
+                <form method="post" onsubmit="if (!confirm('⚠️ RESTORE CHIM DATABASE\n\nThis will COMPLETELY REPLACE the CHIM database with the selected backup.\n\n❌ All current CHIM data will be lost!\n\nAre you absolutely sure?')) { return false; } document.getElementById('importLoadingOverlay').classList.add('active'); return true;">
+                    <input type="hidden" name="action" value="import_from_server">
+                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                    <label for="server_file" style="color: #f8f9fa; font-weight: bold; display: block; margin-bottom: 8px;">Available SQL files on server:</label>
+                    <select name="server_file" id="server_file" required style="width: 100%; padding: 10px; margin: 10px 0;">
+                        <?php foreach ($sqlFiles as $sqlFile): ?>
+                            <option value="<?php echo htmlspecialchars(basename($sqlFile)); ?>">
+                                <?php echo htmlspecialchars(basename($sqlFile)); ?> (<?php echo AutomaticBackup::formatFileSize(filesize($sqlFile)); ?>)
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                    <button type="submit" class="button" style="background-color: #176529; color: white; padding: 12px 24px; margin-top: 10px; width: 100%; font-size: 16px;">
+                        🚀 Import from Server
+                    </button>
+                </form>
+            <?php else: ?>
+                <div class="empty-state">
+                    <div class="empty-state-icon">📁</div>
+                    <p style="margin: 0; color: #ccc;">No SQL files found in the manual backup folder.</p>
+                    <small style="color: #888; display: block; margin-top: 5px;">Place .sql files in the ui/data/manualbackup folder to import them.</small>
+                </div>
+            <?php endif; ?>
         </div>
 
     </div>

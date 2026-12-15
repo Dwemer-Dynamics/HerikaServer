@@ -854,7 +854,11 @@ if ($requestedLogPanel !== '') {
     exit;
 }
 
-require_once(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "profile_loader.php");
+// Logs must render even when PostgreSQL is down, so this page never loads
+// profile_loader.php (its database connection die()s) unless the database answers.
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
 
 $scriptPath = strval($_SERVER['SCRIPT_NAME'] ?? '');
 $uiPos = strpos($scriptPath, '/ui/');
@@ -870,7 +874,10 @@ if (empty($_SESSION['server_logs_csrf'])) {
 $serverLogsCsrf = strval($_SESSION['server_logs_csrf']);
 
 // Auto-trim (lib/log_trim.php) keeps the last 10,000 lines of each log on server startup.
-$db = $GLOBALS['db'] ?? new sql();
+// A short-timeout connection that fails quietly; the setting then shows as unknown.
+$logsDbConn = function_exists('pg_connect')
+    ? @pg_connect('host=localhost port=5432 dbname=dwemer user=dwemer password=dwemer connect_timeout=3')
+    : false;
 $isPost = strtoupper(strval($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST';
 if ($isPost && strval($_POST['action'] ?? '') === 'toggle_auto_trim_logs') {
     if (!hash_equals($serverLogsCsrf, strval($_POST['csrf'] ?? ''))) {
@@ -878,35 +885,47 @@ if ($isPost && strval($_POST['action'] ?? '') === 'toggle_auto_trim_logs') {
         echo 'Invalid or expired form. Reload the page and try again.';
         exit;
     }
-    try {
-        $db->execQuery("CREATE SCHEMA IF NOT EXISTS chim_meta");
-        $db->execQuery("CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
-        $row = $db->fetchOne("SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
-        $currentlyEnabled = !is_array($row) || in_array(strtolower(trim(strval($row['value'] ?? ''))), ['true', '1', 'yes', 'on'], true);
-        $db->upsertRowOnConflict('chim_meta.settings', ['key' => 'AUTO_TRIM_LOGS_ENABLED', 'value' => $currentlyEnabled ? 'false' : 'true'], 'key');
-    } catch (Throwable $e) {
+    if ($logsDbConn) {
         // The button shows the stored state, so a failed write is visible after the redirect.
+        @pg_query($logsDbConn, "CREATE SCHEMA IF NOT EXISTS chim_meta");
+        @pg_query($logsDbConn, "CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
+        $result = @pg_query($logsDbConn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
+        $row = $result ? pg_fetch_assoc($result) : false;
+        $currentlyEnabled = !is_array($row) || in_array(strtolower(trim(strval($row['value'] ?? ''))), ['true', '1', 'yes', 'on'], true);
+        @pg_query_params(
+            $logsDbConn,
+            "INSERT INTO chim_meta.settings (key, value) VALUES ('AUTO_TRIM_LOGS_ENABLED', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            [$currentlyEnabled ? 'false' : 'true']
+        );
     }
     $queryString = strval($_SERVER['QUERY_STRING'] ?? '');
     header('Location: ' . $scriptPath . ($queryString !== '' ? '?' . $queryString : ''));
     exit;
 }
 
-$autoTrimEnabled = true;
-try {
-    $row = $db->fetchOne("SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
+// null means the database could not be reached, so the state is unknown.
+$autoTrimEnabled = null;
+if ($logsDbConn) {
+    $autoTrimEnabled = true; // A missing row or settings table means the default (enabled) applies.
+    $result = @pg_query($logsDbConn, "SELECT value FROM chim_meta.settings WHERE key='AUTO_TRIM_LOGS_ENABLED' LIMIT 1");
+    $row = $result ? pg_fetch_assoc($result) : false;
     if (is_array($row) && isset($row['value'])) {
         $autoTrimEnabled = in_array(strtolower(trim(strval($row['value']))), ['true', '1', 'yes', 'on'], true);
     }
-} catch (Throwable $e) {
-    // A missing settings table means the default (enabled) applies.
+    pg_close($logsDbConn);
+}
+
+// The navbar needs the profile loader and the database, so it is skipped while the database is down.
+$showNavbar = !$isEmbeddedView && $autoTrimEnabled !== null;
+if ($showNavbar) {
+    require_once(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "profile_loader.php");
 }
 
 $TITLE = "🌲 CHIM Server Logs";
 $debugPaneLink = false;
 ob_start();
 include(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "tmpl" . DIRECTORY_SEPARATOR . "head.html");
-if (!$isEmbeddedView) {
+if ($showNavbar) {
     include(__DIR__ . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "tmpl" . DIRECTORY_SEPARATOR . "navbar.php");
 }
 $serverLogsCssFile = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'css' . DIRECTORY_SEPARATOR . 'server-logs.css';
@@ -941,8 +960,13 @@ $serverLogsCssFile = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'css' . DIRECTORY_
             <form class="auto-trim-form" method="post">
                 <input type="hidden" name="action" value="toggle_auto_trim_logs">
                 <input type="hidden" name="csrf" value="<?= h($serverLogsCsrf) ?>">
+<?php if ($autoTrimEnabled === null): ?>
+                <button class="refresh-button" type="button" disabled title="The CHIM database is not reachable, so the auto-trim setting cannot be read or changed">
+                    <span>Auto-trim: unknown</span>
+<?php else: ?>
                 <button class="refresh-button" type="submit" title="Toggle auto-trim on server startup (keeps the last 10,000 lines of each log)">
                     <span>Auto-trim: <?= $autoTrimEnabled ? 'On' : 'Off' ?></span>
+<?php endif; ?>
                 </button>
             </form>
             <div class="toolbar-menu" data-toolbar-menu>
