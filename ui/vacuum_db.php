@@ -1,5 +1,14 @@
 <?php
 //error_reporting(0);
+// VACUUM FULL locks every table, so only run it from the Database page's form with that page's token.
+session_start();
+$csrfToken = (string)($_SESSION['import_db_csrf'] ?? '');
+session_write_close();
+if ($_SERVER['REQUEST_METHOD'] !== 'POST' || $csrfToken === '' || !hash_equals($csrfToken, (string)($_POST['csrf_token'] ?? ''))) {
+    http_response_code(403);
+    echo 'Start database maintenance from the Database page. Nothing was changed.';
+    exit;
+}
 require_once("/var/www/html/HerikaServer/lib/logger.php");
 require_once("/var/www/html/HerikaServer/lib/postgresql.class.php");
 require_once("/var/www/html/HerikaServer/lib/misc_ui_functions.php");

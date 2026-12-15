@@ -118,7 +118,6 @@ function repairOghmaTable(sql $db): array {
         execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS knowledge_class_basic TEXT");
         execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS tags TEXT");
         execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS category TEXT");
-        execOrThrow($db, "UPDATE public.oghma SET topic = LOWER(BTRIM(topic::text)) WHERE topic IS NOT NULL AND topic::text <> LOWER(BTRIM(topic::text))");
         execOrThrow($db, "DELETE FROM public.oghma WHERE topic IS NULL OR BTRIM(topic::text) = ''");
         execOrThrow($db, "
             WITH ranked AS (
@@ -145,6 +144,8 @@ function repairOghmaTable(sql $db): array {
             WHERE o.ctid = r.ctid
               AND r.rn > 1
         ");
+        // Lowercase only after duplicates are gone, or case variants would collide on the unique topic index.
+        execOrThrow($db, "UPDATE public.oghma SET topic = LOWER(BTRIM(topic::text)) WHERE topic IS NOT NULL AND topic::text <> LOWER(BTRIM(topic::text))");
         execOrThrow($db, "
             DO $$
             BEGIN
@@ -270,7 +271,6 @@ function repairCoreConstraints(sql $db): array {
             execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS knowledge_class_basic TEXT");
             execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS tags TEXT");
             execOrThrow($db, "ALTER TABLE public.oghma ADD COLUMN IF NOT EXISTS category TEXT");
-            execOrThrow($db, "UPDATE public.oghma SET topic = LOWER(BTRIM(topic::text)) WHERE topic IS NOT NULL AND topic::text <> LOWER(BTRIM(topic::text))");
 
             if ($results['oghma']['duplicate_groups'] > 0) {
                 execOrThrow($db, "CREATE TABLE public.{$oghmaBackupTable} AS SELECT * FROM public.oghma WHERE false");
@@ -332,6 +332,8 @@ function repairCoreConstraints(sql $db): array {
                 WHERE o.ctid = r.ctid
                   AND r.rn > 1
             ");
+            // Lowercase only after duplicates are gone, or case variants would collide on the unique topic index.
+            execOrThrow($db, "UPDATE public.oghma SET topic = LOWER(BTRIM(topic::text)) WHERE topic IS NOT NULL AND topic::text <> LOWER(BTRIM(topic::text))");
             execOrThrow($db, "
                 DO $$
                 BEGIN
@@ -540,24 +542,35 @@ function autoBackupPath(AutomaticBackup $autoBackup, string $filename): ?string 
 }
 
 // Replaces the CHIM database with an SQL file. On success it sends the browser home and exits; on failure it returns the error HTML.
-function restoreChimDatabaseFromFile(string $sqlPath, bool $resetChimMeta, string $successText, string $webRoot, string $host, string $port, string $username, string $password, string $dbname, string $schema): string {
+// Every non-system schema (public, chim_meta and each playthrough schema) is dropped first so the dump recreates them cleanly.
+// Automatic backups leave out chim_meta.settings, so $keepLocalSettings carries those rows across the restore.
+function restoreChimDatabaseFromFile(string $sqlPath, bool $keepLocalSettings, string $successText, string $webRoot, string $host, string $port, string $username, string $password, string $dbname): string {
     $conn = @pg_connect("host=$host port=$port dbname=$dbname user=$username password=$password");
     if (!$conn) {
         return "<p><strong>Error:</strong> Failed to connect to the CHIM database.</p>";
     }
 
-    $queries = ["DROP SCHEMA IF EXISTS $schema CASCADE"];
-    if ($resetChimMeta) {
-        $queries[] = "DROP SCHEMA IF EXISTS chim_meta CASCADE";
+    $localSettings = [];
+    if ($keepLocalSettings) {
+        $settingsResult = @pg_query($conn, "SELECT key, value FROM chim_meta.settings");
+        if ($settingsResult) {
+            $localSettings = pg_fetch_all($settingsResult) ?: [];
+            pg_free_result($settingsResult);
+        }
     }
-    $queries[] = "DROP EXTENSION IF EXISTS vector CASCADE";
-    $queries[] = "DROP EXTENSION IF EXISTS pg_trgm CASCADE";
-    $queries[] = "CREATE SCHEMA $schema";
-    if ($resetChimMeta) {
-        $queries[] = "CREATE SCHEMA chim_meta";
+
+    $schemaResult = @pg_query($conn, "SELECT schema_name FROM information_schema.schemata WHERE schema_name <> 'information_schema' AND schema_name NOT LIKE 'pg_%' ORDER BY CASE WHEN schema_name = 'public' THEN 1 ELSE 0 END, schema_name");
+    if (!$schemaResult) {
+        $error = "<p><strong>Error:</strong> Failed to list CHIM database schemas: " . htmlspecialchars(pg_last_error($conn)) . "</p>";
+        pg_close($conn);
+        return $error;
     }
-    $queries[] = "CREATE EXTENSION vector";
-    $queries[] = "CREATE EXTENSION IF NOT EXISTS pg_trgm";
+    $queries = [];
+    foreach (pg_fetch_all_columns($schemaResult, 0) as $schemaName) {
+        $queries[] = "DROP SCHEMA IF EXISTS " . pg_escape_identifier($conn, $schemaName) . " CASCADE";
+    }
+    pg_free_result($schemaResult);
+    $queries[] = "CREATE SCHEMA public";
 
     foreach ($queries as $query) {
         if (!@pg_query($conn, $query)) {
@@ -566,15 +579,29 @@ function restoreChimDatabaseFromFile(string $sqlPath, bool $resetChimMeta, strin
             return $error;
         }
     }
-    pg_close($conn);
 
-    $psqlCommand = "PGPASSWORD=" . escapeshellarg($password) . " psql -h " . escapeshellarg($host) . " -p " . escapeshellarg($port) . " -U " . escapeshellarg($username) . " -d " . escapeshellarg($dbname) . " -f " . escapeshellarg($sqlPath);
-    $output = [];
-    $returnVar = 0;
-    exec($psqlCommand, $output, $returnVar);
-    if ($returnVar !== 0) {
-        return "<p><strong>Error:</strong> Failed to restore the CHIM database.</p><pre>" . htmlspecialchars(implode("\n", $output)) . "</pre>";
+    $psqlOutput = '';
+    if (!runPsql('-q -f ' . escapeshellarg($sqlPath), $host, $port, $username, $password, $dbname, $psqlOutput)) {
+        pg_close($conn);
+        if (strlen($psqlOutput) > 4000) {
+            $psqlOutput = "...\n" . substr($psqlOutput, -4000);
+        }
+        return "<p><strong>Error:</strong> The CHIM database restore stopped at the first error. The database may be incomplete; restore a working backup before playing.</p><pre>" . htmlspecialchars($psqlOutput) . "</pre>";
     }
+
+    if ($localSettings) {
+        $ok = @pg_query($conn, "CREATE SCHEMA IF NOT EXISTS chim_meta")
+            && @pg_query($conn, "CREATE TABLE IF NOT EXISTS chim_meta.settings (key TEXT PRIMARY KEY, value TEXT)");
+        foreach ($localSettings as $setting) {
+            $ok = $ok && @pg_query_params($conn, "INSERT INTO chim_meta.settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [$setting['key'], $setting['value']]);
+        }
+        if (!$ok) {
+            $error = "<p><strong>Error:</strong> The CHIM database was restored, but its local settings could not be put back: " . htmlspecialchars(pg_last_error($conn)) . "</p>";
+            pg_close($conn);
+            return $error;
+        }
+    }
+    pg_close($conn);
 
     $jsonFlags = JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES;
     $home = json_encode($webRoot . '/ui/home.php', $jsonFlags);
@@ -623,7 +650,7 @@ if (($_GET['action'] ?? '') === 'download_auto' && isset($_GET['filename'])) {
 }
 
 // Manual backup: dump the CHIM database and stream it as a download.
-if (($_GET['action'] ?? '') === 'backup') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'backup') {
     shell_exec('echo "localhost:5432:dwemer:dwemer:dwemer" > /tmp/.pgpass; chmod 600 /tmp/.pgpass');
     $filename = "manual_backup_" . date("Y-m-d_H-i-s") . ".sql";
     $backupFile = $rootPath . 'data/export_' . $filename;
@@ -642,6 +669,7 @@ if (($_GET['action'] ?? '') === 'backup') {
     if (is_file($backupFile)) {
         unlink($backupFile);
     }
+    redirectWithMessage($message);
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'toggle_auto_enabled') {
@@ -683,7 +711,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'resto
     $backupPath = autoBackupPath($autoBackup, (string)($_POST['filename'] ?? ''));
     $message = $backupPath === null
         ? "<p><strong>Error:</strong> Invalid backup file specified.</p>"
-        : restoreChimDatabaseFromFile($backupPath, false, 'CHIM database restored from automatic backup.', $webRoot, $host, $port, $username, $password, $dbname, $schema);
+        : restoreChimDatabaseFromFile($backupPath, true, 'CHIM database restored from automatic backup.', $webRoot, $host, $port, $username, $password, $dbname);
     redirectWithMessage($message);
 }
 
@@ -693,7 +721,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'impor
     $fullPath = realpath($manualBackupDir . basename((string)($_POST['server_file'] ?? '')));
     $baseDir = realpath($manualBackupDir);
     $message = ($fullPath && $baseDir && strpos($fullPath, $baseDir . DIRECTORY_SEPARATOR) === 0 && strtolower(pathinfo($fullPath, PATHINFO_EXTENSION)) === 'sql' && is_file($fullPath))
-        ? restoreChimDatabaseFromFile($fullPath, true, 'CHIM database restored from server file.', $webRoot, $host, $port, $username, $password, $dbname, $schema)
+        ? restoreChimDatabaseFromFile($fullPath, false, 'CHIM database restored from server file.', $webRoot, $host, $port, $username, $password, $dbname)
         : "<p><strong>Error:</strong> Invalid file selected or file does not exist.</p>";
     redirectWithMessage($message);
 }
@@ -778,7 +806,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reset
             $db->execQuery("DELETE FROM public.database_versioning WHERE tablename = " . $db->escapeLiteral($tablename));
             $message = "<p><strong>✅ Database version reset successfully!</strong></p>";
             $message .= "<p>Table: <strong>" . htmlspecialchars($tablename) . "</strong></p>";
-            $message .= "<p>This update will be re-applied on the next server restart.</p>";
+            $message .= "<p>CHIM re-applies this update automatically the next time a CHIM page loads.</p>";
         } else {
             $message = "<p><strong>Error:</strong> Invalid table name.</p>";
         }
@@ -796,7 +824,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reset
         $db->execQuery("DELETE FROM public.database_versioning");
         $message = "<p><strong>✅ All database versions reset successfully!</strong></p>";
         $message .= "<p>Reset <strong>{$count}</strong> version entries.</p>";
-        $message .= "<p><strong>⚠️ Important:</strong> All database updates will be re-applied on the next server restart. This may take several minutes.</p>";
+        $message .= "<p><strong>⚠️ Important:</strong> CHIM re-applies these updates automatically the next time a CHIM page loads. This may take several minutes.</p>";
     } catch (Throwable $e) {
         $message = "<p><strong>Error:</strong> " . htmlspecialchars($e->getMessage()) . "</p>";
     }
@@ -1333,9 +1361,13 @@ if (!empty($_SESSION['import_db_flash'])) {
                 <p style="color: #ccc; font-size: 14px;">CHIM only. Other mods' databases are not included.</p>
             </div>
             <div class="card-actions">
-                <a href="?action=backup" class="button" style="background-color: #176529; color: white; width: 100%; text-align: center;">
-                    Create Backup
-                </a>
+                <form method="post" style="margin: 0;">
+                    <input type="hidden" name="action" value="backup">
+                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                    <button type="submit" class="button" style="background-color: #176529; color: white; width: 100%;">
+                        Create Backup
+                    </button>
+                </form>
             </div>
         </div>
 
@@ -1361,10 +1393,12 @@ if (!empty($_SESSION['import_db_flash'])) {
                 <p><strong>⚠️ Important:</strong> Make sure Skyrim is stopped before running maintenance.</p>
             </div>
             <div class="card-actions">
-                <button onclick="if (confirm('Database maintenance will optimize and compact the database.\n\n- Make sure Skyrim game is stopped\n- To reclaim unused space, free temporary space is required\n- During this operation tables will be locked, do not interrupt\n- This could take some time, please wait until you see the confirmation\n\nContinue?')) { window.open('<?php echo $webRoot; ?>/ui/vacuum_db.php', 'Database_maintenance', 'resizable=yes,scrollbars=yes,titlebar=no,width=800,height=600'); return false; }"
-                        class="button" style="background-color: #fd7e14; color: white; width: 100%;">
-                    Run Database Maintenance
-                </button>
+                <form method="post" action="<?php echo $webRoot; ?>/ui/vacuum_db.php" target="Database_maintenance" style="margin: 0;" onsubmit="if (!confirm('Database maintenance will optimize and compact the database.\n\n- Make sure Skyrim game is stopped\n- To reclaim unused space, free temporary space is required\n- During this operation tables will be locked, do not interrupt\n- This could take some time, please wait until you see the confirmation\n\nContinue?')) { return false; } window.open('', 'Database_maintenance', 'resizable=yes,scrollbars=yes,titlebar=no,width=800,height=600'); return true;">
+                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
+                    <button type="submit" class="button" style="background-color: #fd7e14; color: white; width: 100%;">
+                        Run Database Maintenance
+                    </button>
+                </form>
             </div>
         </div>
 
@@ -1579,15 +1613,15 @@ if (!empty($_SESSION['import_db_flash'])) {
     
     <div class="message">
         <h3>🗄️ Database Versioning Manager</h3>
-        <p>This table tracks which database updates have been applied. Resetting an entry will cause that specific update to be re-applied on the next server restart.</p>
+        <p>This table tracks which database updates have been applied. Resetting an entry makes CHIM re-apply that update automatically the next time a CHIM page loads.</p>
         
         <div class="instruction-box">
             <h4 style="color: #4ade80; margin: 0 0 10px 0;">ℹ️ How It Works</h4>
             <ul style="color: #f8f9fa; margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.6;">
                 <li>Each entry represents a database update that has been applied</li>
-                <li><strong>Reset Individual Entry:</strong> Deletes one entry - that specific update will be re-applied on restart</li>
-                <li><strong>Reset All:</strong> Deletes all entries - ALL updates will be re-applied on restart (may take several minutes)</li>
-                <li><strong>⚠️ Important:</strong> Changes take effect only after restarting the server</li>
+                <li><strong>Reset Individual Entry:</strong> Deletes one entry - CHIM re-applies that update automatically the next time a CHIM page loads</li>
+                <li><strong>Reset All:</strong> Deletes all entries - CHIM re-applies these updates automatically the next time a CHIM page loads (may take several minutes)</li>
+                <li><strong>⚠️ Important:</strong> No restart is needed; the next CHIM page load applies the updates</li>
             </ul>
         </div>
         
@@ -1609,7 +1643,7 @@ if (!empty($_SESSION['import_db_flash'])) {
                         Repair Database Constraints
                     </button>
                 </form>
-                <form method="post" style="margin: 0;" onsubmit="return confirm('⚠️ RESET ALL DATABASE VERSIONS\n\nThis will delete ALL version entries.\n\n⚠️ WARNING:\n- All database updates will be re-applied on next restart\n- This may take several minutes\n- Some updates may overwrite or modify data\n\nAre you absolutely sure you want to continue?');">
+                <form method="post" style="margin: 0;" onsubmit="return confirm('⚠️ RESET ALL DATABASE VERSIONS\n\nThis will delete ALL version entries.\n\n⚠️ WARNING:\n- CHIM re-applies these updates automatically the next time a CHIM page loads\n- This may take several minutes\n- Some updates may overwrite or modify data\n\nAre you absolutely sure you want to continue?');">
                     <input type="hidden" name="action" value="reset_all_db_versions">
                     <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
                     <button type="submit" class="button" style="background-color: #dc3545; color: white; padding: 8px 16px; font-size: 14px;">
@@ -1638,7 +1672,7 @@ if (!empty($_SESSION['import_db_flash'])) {
                                     <?php echo htmlspecialchars(formatVersionDate($entry['version'])); ?>
                                 </td>
                                 <td style="text-align: center;">
-                                    <form method="post" style="margin: 0;" onsubmit="return confirm('⚠️ RESET VERSION ENTRY\n\nTable: <?php echo htmlspecialchars($entry['tablename']); ?>\nVersion: <?php echo htmlspecialchars($entry['version']); ?>\n\nThis update will be re-applied on the next server restart.\n\nAre you sure?');">
+                                    <form method="post" style="margin: 0;" onsubmit="return confirm('⚠️ RESET VERSION ENTRY\n\nTable: ' + <?php echo htmlspecialchars(json_encode((string)$entry['tablename'], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8'); ?> + '\nVersion: ' + <?php echo htmlspecialchars(json_encode((string)$entry['version'], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8'); ?> + '\n\nCHIM re-applies this update automatically the next time a CHIM page loads.\n\nAre you sure?');">
                                         <input type="hidden" name="action" value="reset_db_version">
                                         <input type="hidden" name="tablename" value="<?php echo htmlspecialchars($entry['tablename']); ?>">
                                 <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken); ?>">
