@@ -1065,6 +1065,8 @@ if (!empty($_SESSION['import_db_flash'])) {
             font-size: 16px;
             font-weight: bold;
             color: #f8f9fa;
+        }
+
         /* Backup list container */
         .backup-list {
             background: rgba(26, 26, 26, 0.8);
