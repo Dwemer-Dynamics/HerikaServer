@@ -60,15 +60,6 @@ $password = 'dwemer';
 // Initialize message variable
 $message = '';
 
-// Whole-server backups live in the Distro Database Manager; link to it only when it is installed next to this server.
-$distroDashboardRoot = preg_replace('#/HerikaServer$#', '/Dwemer-Dashboard', $webRoot);
-if (!is_string($distroDashboardRoot) || trim($distroDashboardRoot) === '' || $distroDashboardRoot === $webRoot) {
-    $distroDashboardRoot = '/Dwemer-Dashboard';
-}
-$distroDatabaseManagerUrl = is_file(dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'Dwemer-Dashboard' . DIRECTORY_SEPARATOR . 'data_manager.php')
-    ? rtrim($distroDashboardRoot, '/') . '/data_manager.php'
-    : null;
-
 // Every POST on this page changes the database, so each one must carry this page's token.
 if (empty($_SESSION['import_db_csrf'])) {
     $_SESSION['import_db_csrf'] = bin2hex(random_bytes(32));
@@ -1426,9 +1417,7 @@ if (!empty($_SESSION['import_db_flash'])) {
     ?>
     <div class="message" style="margin-bottom: 10px;">
         <h3 style="margin-bottom: 6px;">💾 CHIM database backups (CHIM only)</h3>
-        <p style="margin: 0;">Whole-server backups of every mod are in the Distro Database Manager.<?php if ($distroDatabaseManagerUrl !== null): ?>
-            <a href="<?php echo htmlspecialchars($distroDatabaseManagerUrl, ENT_QUOTES, 'UTF-8'); ?>" target="_top" style="color: #ffb862;">Open Distro Database Manager</a>
-        <?php endif; ?></p>
+        <p style="margin: 0;">These tools back up the CHIM database only.</p>
     </div>
     <div class="grid-container" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));">
 
