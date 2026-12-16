@@ -102,7 +102,11 @@ $GLOBALS["TASKS"]["middleterm"]["fn"] = function () {
     if (chimIsGlobalLlmConnectorEnabled('CORE_CONNECTOR_SUMMARY')) {
         if (isset($GLOBALS["FEATURES"]["MEMORY_EMBEDDING"]["AUTO_CREATE_SUMMARYS"]) && $GLOBALS["FEATURES"]["MEMORY_EMBEDDING"]["AUTO_CREATE_SUMMARYS"] === true) {
             error_log("[MIDDLETERM] Auto-create summary is enabled, interval: {$pfi}");
-            if (($maxRow - $lastMemory) > ($pfi)) {
+            // Newer completions can advance the game clock past a deferred batch.
+            require_once $enginePath . "lib/memory_summary_episodes.php";
+            if (($maxRow - $lastMemory) > $pfi ||
+                (chimMemorySummarySchemaReady($GLOBALS["db"]) &&
+                 $GLOBALS["db"]->fetchOne("SELECT 1 FROM memory_summary WHERE " . CHIM_DUE_MEMORY_SQL . " LIMIT 1"))) {
                 // Run memory compaction silently
                 $shellResult = shell_exec("php {$GLOBALS["ENGINE_PATH"]}/debug/util_memory_subsystem.php compact embed 1 2>/dev/null");
             }
