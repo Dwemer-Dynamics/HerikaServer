@@ -75,6 +75,15 @@ final class SpeechAudienceBackfillTest extends TestCase
         $this->assertSame(0, chimWidenChatPeopleFromSpeech([1, 2], '|Mila Valentia|Lucia|Freya|'));
     }
 
+    public function testNarratorAndUntargetedPrivateModeLinesAreLeftAsWritten(): void
+    {
+        $this->row(1, '|The Narrator|', 'The Narrator: The wind howls.');
+        $this->assertSame(0, chimWidenChatPeopleFromSpeech([1], '|The Narrator|Lucia|Freya|'));
+        $this->row(2, '|Mila Valentia|Freya|', 'Mila Valentia: Not here.', 101);
+        $this->assertSame(0, chimWidenChatPeopleFromSpeech([2], '|Mila Valentia|Lucia|Freya|', true));
+        $this->assertSame(1, chimWidenChatPeopleFromSpeech([2], '|Mila Valentia|Lucia|Freya|'));
+    }
+
     public function testStateSuffixDoesNotDuplicateAName(): void
     {
         $this->row(1, '|Mila Valentia|Lucia (busy)|Freya|', 'Mila Valentia: Look. (talking to Freya)');
