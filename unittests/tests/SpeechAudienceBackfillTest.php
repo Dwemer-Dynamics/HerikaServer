@@ -21,9 +21,10 @@ final class SpeechAudienceBackfillTest extends TestCase
                     $ids = array_map('intval', explode(',', $m[1]));
                     return array_values(array_filter($this->rows, fn($r) => in_array($r['rowid'], $ids, true)));
                 }
-                if (preg_match("/gamets=(\d+) AND data LIKE '(.*):%'/", $sql, $m)) {
+                if (preg_match("/gamets=(\d+) AND ts=(\d+) AND COALESCE\(delivery_state, 'emitted'\)<>'aborted' AND data LIKE '(.*):%'/", $sql, $m)) {
                     return array_values(array_filter($this->rows, fn($r) => $r['gamets'] === (int)$m[1]
-                        && str_starts_with($r['data'], stripslashes($m[2]) . ':')));
+                        && $r['ts'] === (int)$m[2] && $r['state'] !== 'aborted'
+                        && str_starts_with($r['data'], stripslashes($m[3]) . ':')));
                 }
                 return [];
             }
@@ -36,9 +37,9 @@ final class SpeechAudienceBackfillTest extends TestCase
         $GLOBALS['db'] = $this->fakeDb;
     }
 
-    private function row(int $id, string $people, string $data, int $gamets = 100): void
+    private function row(int $id, string $people, string $data, int $gamets = 100, int $ts = 50, string $state = 'emitted'): void
     {
-        $this->fakeDb->rows[$id] = ['rowid' => $id, 'gamets' => $gamets, 'people' => $people, 'data' => $data];
+        $this->fakeDb->rows[$id] = ['rowid' => $id, 'gamets' => $gamets, 'ts' => $ts, 'state' => $state, 'people' => $people, 'data' => $data];
     }
 
     public function testAddsEveryoneWhoHeardTheLine(): void
@@ -54,6 +55,8 @@ final class SpeechAudienceBackfillTest extends TestCase
         $this->row(2, '|Mila Valentia|Freya|', 'Mila Valentia: Pack light. (talking to Freya)');
         $this->row(3, '|Lucia|Freya|', 'Lucia: Already packed. (talking to Freya)');
         $this->row(4, '|Mila Valentia|Freya|', 'Mila Valentia: Earlier turn. (talking to Freya)', 90);
+        $this->row(5, '|Mila Valentia|Freya|', 'Mila Valentia: Earlier turn, game time frozen. (talking to Freya)', 100, 40);
+        $this->row(6, '|Mila Valentia|Freya|', 'Mila Valentia: Interrupted. (talking to Freya)', 100, 50, 'aborted');
         $this->assertSame(2, chimWidenChatPeopleFromSpeech([1], '|Mila Valentia|Lucia|Freya|'));
         $this->assertSame([1, 2], array_keys($this->fakeDb->updates));
     }

@@ -846,7 +846,7 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
                     Logger::info("[SPATIAL_SCOPE] _speech widened people on {$widenedRows} chat row(s) for {$speechUtteranceId}");
                 }
             }
-            // _speech does not otherwise mutate eventlog.people. It marks matching rows as spoken.
+            // Beyond that additive widening, _speech marks matching rows as spoken.
             if (!$isPlayerSpeech && $speechSpeaker !== "") {
                 $chatRowId = 0;
                 $rowsToUpdate = $matchedUtteranceRowIds;

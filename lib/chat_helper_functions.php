@@ -3146,8 +3146,12 @@ function normalizePeoplePipeList($peopleNames)
  * line. The plugin's _speech callback later reports who could actually hear that line.
  * This merges those hearers in.
  *
- * The whole NPC turn is widened (every chat row with the same speaker and gamets), not
- * only the sentence that was reported. _speech arrives after each sentence finishes, but
+ * The whole NPC turn is widened, not only the sentence that was reported. A turn is every
+ * non-aborted chat row with the same speaker, gamets and ts: all sentences of one reply are
+ * logged from the same request, so they share both. ts is the plugin's real-time clock, so
+ * it still separates turns while game time is frozen in dialogue menus and gamets repeats.
+ * Every sentence in the turn gets the hearers of the first reported sentence (additive).
+ * _speech arrives after each sentence finishes, but
  * the plugin sends the next rechat as the last sentence starts, and the rechat copies its
  * audience from the newest row of the pair - the last sentence. Widening the turn on the
  * first report means that row is already complete when the rechat reads it.
@@ -3169,17 +3173,18 @@ function chimWidenChatPeopleFromSpeech(array $rowIds, string $heardPipe): int
     $base = fn($name) => strtolower(trim((string)preg_replace('/\s*\([^)]*\)\s*$/', '', (string)$name)));
 
     $changed = 0;
-    $matched = $db->fetchAll("SELECT rowid, gamets, data FROM eventlog WHERE type='chat' AND rowid IN (" . implode(",", $rowIds) . ")");
+    $matched = $db->fetchAll("SELECT rowid, gamets, ts, data FROM eventlog WHERE type='chat' AND rowid IN (" . implode(",", $rowIds) . ")");
     $turns = [];
     foreach ((array)$matched as $m) {
         $speaker = trim((string)strstr((string)($m["data"] ?? ""), ":", true));
         if ($speaker !== "") {
-            $turns[intval($m["gamets"]) . "|" . $speaker] = [intval($m["gamets"]), $speaker];
+            $turns[intval($m["gamets"]) . "|" . intval($m["ts"]) . "|" . $speaker] = [intval($m["gamets"]), intval($m["ts"]), $speaker];
         }
     }
     $rows = [];
-    foreach ($turns as [$gamets, $speaker]) {
-        $siblings = $db->fetchAll("SELECT rowid, people, data FROM eventlog WHERE type='chat' AND gamets={$gamets}"
+    foreach ($turns as [$gamets, $ts, $speaker]) {
+        $siblings = $db->fetchAll("SELECT rowid, people, data FROM eventlog WHERE type='chat' AND gamets={$gamets} AND ts={$ts}"
+            . " AND COALESCE(delivery_state, 'emitted')<>'aborted'"
             . " AND data LIKE '" . $db->escape(addcslashes($speaker, "%_\\")) . ":%'");
         foreach ((array)$siblings as $sibling) {
             $rows[intval($sibling["rowid"])] = $sibling;
