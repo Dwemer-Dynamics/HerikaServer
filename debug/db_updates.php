@@ -8771,6 +8771,20 @@ if ($checkVersion("memory_summary_episodes") < 20261004001) {
     else Logger::error("Failed to apply memory episode source linkage migration");
 }
 
+// Retry deadlines belong to the original playthrough and survive worker restarts.
+if ($checkVersion("memory_summary_retry") < 20261216001) {
+    $migrationOk = $db->execQuery("ALTER TABLE public.memory_summary
+        ADD COLUMN IF NOT EXISTS summary_failures integer DEFAULT 0 NOT NULL,
+        ADD COLUMN IF NOT EXISTS summary_retry_at timestamp with time zone") !== false;
+    if ($migrationOk) {
+        $migrationOk = $db->execQuery("CREATE INDEX IF NOT EXISTS memory_summary_pending_idx
+            ON public.memory_summary(gamets_truncated, rowid)
+            WHERE summary IS NULL AND source_rowid IS NULL") !== false;
+    }
+    if ($migrationOk) $updateVersion("memory_summary_retry", 20261216001);
+    else Logger::error("Failed to apply memory summary retry migration");
+}
+
 // Register editable Interact guidance without changing existing custom overrides.
 if ($checkVersion('interact_prompts') < 20261005001) {
     require_once __DIR__.'/../lib/interact_prompts.php';

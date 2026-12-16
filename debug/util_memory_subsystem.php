@@ -36,10 +36,8 @@ if (!chimIsGlobalLlmConnectorEnabled('CORE_CONNECTOR_SUMMARY')) {
 
 if (in_array($argv[1] ?? '', ['compact', 'sync', 'resync', 'fixcomp'], true)) {
     $schemaDb = new sql();
-    $schemaReady = $schemaDb->fetchOne("SELECT 1 AS ready FROM information_schema.columns
-        WHERE table_schema='public' AND table_name='memory_summary' AND column_name='source_rowid'");
-    if (empty($schemaReady['ready'])) {
-        Logger::warn('Memory episode migration is required; run the database update before memory processing.');
+    if (!chimMemorySummarySchemaReady($schemaDb)) {
+        Logger::warn('Memory summary migration is required; run the database update before memory processing.');
         exit(1);
     }
 }
@@ -807,6 +805,13 @@ Note: Memories are stored in memory_summary table, which holds info from events/
         echo "Starting memory compaction process..." . PHP_EOL;
         $db = new sql();
 
+        // The CLI session releases this lock on exit, including after a failed request.
+        $lock = $db->fetchOne("SELECT pg_try_advisory_lock(hashtext('chim_memory_compact')) AS locked");
+        if (($lock['locked'] ?? 'f') !== 't') {
+            echo "Memory compaction is already running." . PHP_EOL;
+            return;
+        }
+
         echo "Packing existing data into summary..." . PHP_EOL;
         $maxRow = PackIntoSummary();
         echo "Packing complete. Max gamets_truncated row ID from existing summaries: {$maxRow}" . PHP_EOL;
@@ -816,16 +821,17 @@ Note: Memories are stored in memory_summary table, which holds info from events/
         echo "Packing complete. Max gamets_truncated row ID from existing summaries: {$maxRow}" . PHP_EOL;
 
         echo "Checking for new entries to summarize and compact..." . PHP_EOL;
-        $count_query              = "select COUNT(*) as count from memory_summary where summary is null AND source_rowid IS NULL AND (scope IS NULL OR scope='global') AND classifier IN ('dialogue','diary')";
-        $count_result_res_compact = $db->query($count_query);
-        $count_result_arr         = $db->fetchArray($count_result_res_compact);
-        $entries_to_process_count = $count_result_arr ? (int) $count_result_arr['count'] : 0;
+        $limit = isset($argv[3]) ? ' LIMIT ' . max(0, (int)$argv[3]) : '';
+        $results = $db->query("SELECT gamets_truncated,packed_message,uid,classifier,rowid,companions,scope
+            FROM memory_summary WHERE " . CHIM_DUE_MEMORY_SQL . "
+            ORDER BY gamets_truncated ASC, rowid ASC" . $limit);
+        $entries_to_process_count = $results ? pg_num_rows($results) : 0;
 
         $processed_in_loop_counter = 0;
         $connectionHandler = null;
 
         if ($entries_to_process_count == 0) {
-            echo "No new entries found to summarize and compact." . PHP_EOL;
+            echo "No memory summaries due for this run." . PHP_EOL;
         } else {
             echo "Found {$entries_to_process_count} entries to process. Starting summarization..." . PHP_EOL;
 
@@ -838,17 +844,7 @@ Note: Memories are stored in memory_summary table, which holds info from events/
 
                 error_log("Using connector {$currentConnectorData["driver"]}/{$currentConnectorData["model"]}");
 
-                $results_query = "select gamets_truncated,packed_message,uid,classifier,rowid,companions,scope from memory_summary where summary is null AND source_rowid IS NULL AND (scope IS NULL OR scope='global') AND classifier IN ('dialogue','diary') order by gamets_truncated asc, rowid asc";
-                $results       = $db->query($results_query);
-
                 while ($row = $db->fetchArray($results)) {
-
-                if (isset($argv[3])) { // User-defined limit for number of entries to process
-                    if ($processed_in_loop_counter >= ($argv[3] + 0)) {
-                        echo "Reached processing limit of {$argv[3]} entries." . PHP_EOL;
-                        break;
-                    }
-                }
 
                 // Include the prior canonical bucket's episodes in deterministic, bounded context.
                 $prevMemory = $db->fetchOne("SELECT rowid FROM memory_summary
@@ -937,12 +933,15 @@ Note: Memories are stored in memory_summary table, which holds info from events/
 
                     $GLOBALS["FORCE_MAX_TOKENS"] = $GLOBALS["CONNECTOR"][$GLOBALS["CURRENT_CONNECTOR"]]["MAX_TOKENS_MEMORY"];
 
-                    $buffer = $connectionHandler->fast_request($prompt, [], "summary");
-
-                    $episodes = chimParseMemoryEpisodes($buffer);
+                    try {
+                        $buffer = $connectionHandler->fast_request($prompt, [], "summary");
+                        $episodes = chimParseMemoryEpisodes($buffer);
+                    } catch (Throwable $e) {
+                        $episodes = [];
+                    }
                     if (!$episodes) {
                         $processed_in_loop_counter++;
-                        Logger::warn("Invalid or empty memory summary for source {$row['rowid']}; retained for a later retry.");
+                        chimDeferMemorySummary($db, $row);
                         continue;
                     }
                     $TEST_TEXT = $episodes[0]['summary'];
@@ -958,15 +957,13 @@ Note: Memories are stored in memory_summary table, which holds info from events/
                     $episodes = [['summary' => $TEST_TEXT, 'tags' => extractMemoryTagsColumn($TEST_TEXT)]];
                 }
                 if (!chimSaveMemoryEpisodes($db, $row, $episodes)) {
-                    Logger::warn("Memory source {$row['rowid']} was not saved (failed or already handled).");
+                    chimDeferMemorySummary($db, $row);
                 }
 
                 } // End while loop
 
                 if ($processed_in_loop_counter > 0) {
                     echo "Attempted summarization for {$processed_in_loop_counter} entries (out of {$entries_to_process_count} found needing update)." . PHP_EOL;
-                } elseif ($entries_to_process_count > 0) {
-                    echo "Found {$entries_to_process_count} entries, but 0 were processed in this run (check logs for details or processing limit if set via third argument)." . PHP_EOL;
                 }
             }
         }

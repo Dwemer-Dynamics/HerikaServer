@@ -1238,12 +1238,16 @@ CREATE TABLE public.memory_summary (
     tags text,
     scope text,
     native_vec tsvector,
-    source_rowid integer
+    source_rowid integer,
+    summary_failures integer DEFAULT 0 NOT NULL,
+    summary_retry_at timestamp with time zone
 );
 
 
 ALTER TABLE public.memory_summary OWNER TO dwemer;
 CREATE INDEX memory_summary_source_rowid_idx ON public.memory_summary(source_rowid) WHERE source_rowid IS NOT NULL;
+CREATE INDEX memory_summary_pending_idx ON public.memory_summary(gamets_truncated, rowid)
+    WHERE summary IS NULL AND source_rowid IS NULL;
 
 --
 -- Name: memory_summary_rowid_seq; Type: SEQUENCE; Schema: public; Owner: dwemer
