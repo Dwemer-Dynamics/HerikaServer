@@ -81,6 +81,10 @@ function chimParseMemoryEpisodes($buffer): array
 function chimSaveMemoryEpisodes($db, array $source, array $episodes): bool
 {
     if (!$episodes) return false;
+    // A blank summary would leave the source due forever, so treat it as a failed attempt.
+    foreach ($episodes as $episode) {
+        if (!is_string($episode['summary'] ?? null) || trim($episode['summary']) === '') return false;
+    }
     try {
         $saved = $db->fetchOne("WITH episodes AS (
                 SELECT episode->>'summary' AS summary, episode->>'tags' AS tags, position

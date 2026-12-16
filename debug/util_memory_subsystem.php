@@ -339,6 +339,12 @@ function syncIndividualMemorySummaries($db, $connectionHandler = null, $maxBatch
             "Additional instructions: {SUMMARY_PROMPT}";
     }
 
+    // Individual sync advances by gamets, so stop before the oldest unfinished dialogue batch;
+    // otherwise a batch that is summarized after a retry would be skipped for good.
+    $oldestPending = $db->fetchOne("SELECT MIN(gamets_truncated) AS gamets FROM memory_summary
+        WHERE summary IS NULL AND source_rowid IS NULL AND (scope IS NULL OR scope='global') AND classifier='dialogue'");
+    $pendingCutoff = isset($oldestPending["gamets"]) ? "AND ms.gamets_truncated < " . intval($oldestPending["gamets"]) : "";
+
     $createdCount = 0;
     foreach ($enabledNpcs as $npcRow) {
         $npcName = trim((string)($npcRow["npc_name"] ?? ''));
@@ -359,6 +365,7 @@ function syncIndividualMemorySummaries($db, $connectionHandler = null, $maxBatch
               AND ms.source_rowid IS NULL
               AND (ms.scope IS NULL OR ms.scope='global')
               AND ms.gamets_truncated > $lastScopedGamets
+              $pendingCutoff
               AND (
                     EXISTS (
                         SELECT 1
@@ -937,6 +944,7 @@ Note: Memories are stored in memory_summary table, which holds info from events/
                         $buffer = $connectionHandler->fast_request($prompt, [], "summary");
                         $episodes = chimParseMemoryEpisodes($buffer);
                     } catch (Throwable $e) {
+                        Logger::warn("Memory summary request failed for source {$row['rowid']}: " . $e->getMessage());
                         $episodes = [];
                     }
                     if (!$episodes) {
