@@ -341,8 +341,15 @@ function syncIndividualMemorySummaries($db, $connectionHandler = null, $maxBatch
 
     // Individual sync advances by gamets, so stop before the oldest unfinished dialogue batch;
     // otherwise a batch that is summarized after a retry would be skipped for good.
-    $oldestPending = $db->fetchOne("SELECT MIN(gamets_truncated) AS gamets FROM memory_summary
+    // A batch that has already failed 5 times (about 7 hours of retries) stops holding NPC memories back,
+    // so one batch the summary model always rejects cannot freeze every NPC's memories.
+    $oldestPending = $db->fetchOne("SELECT MIN(gamets_truncated) FILTER (WHERE summary_failures < 5) AS gamets,
+            COUNT(*) FILTER (WHERE summary_failures >= 5) AS stuck
+        FROM memory_summary
         WHERE summary IS NULL AND source_rowid IS NULL AND (scope IS NULL OR scope='global') AND classifier='dialogue'");
+    if (intval($oldestPending["stuck"] ?? 0) > 0) {
+        Logger::warn("{$oldestPending['stuck']} dialogue memory batch(es) failed 5+ summary attempts; NPC memories continue past them.");
+    }
     $pendingCutoff = isset($oldestPending["gamets"]) ? "AND ms.gamets_truncated < " . intval($oldestPending["gamets"]) : "";
 
     $createdCount = 0;
