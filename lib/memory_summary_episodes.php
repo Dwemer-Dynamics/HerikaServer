@@ -29,6 +29,9 @@ function chimDeferMemorySummary($db, array $source): void
         [$source['rowid'], $source['packed_message'], $source['uid'], $source['gamets_truncated'], $source['classifier']]);
     if ($retry) {
         Logger::warn("Memory summary failed for source {$source['rowid']} (attempt {$retry['summary_failures']}); retry after {$retry['summary_retry_at']}.");
+        if (intval($retry['summary_failures']) === 5) {
+            Logger::warn("Memory summary source {$source['rowid']} has failed 5 times; once newer summaries succeed, NPC memories continue past it.");
+        }
     }
 }
 
@@ -109,9 +112,20 @@ function chimSaveMemoryEpisodes($db, array $source, array $episodes): bool
             ) SELECT rowid, (SELECT count(*) FROM siblings)+1 AS episode_count FROM canonical",
             [json_encode($episodes, JSON_THROW_ON_ERROR), intval($source['rowid']), $source['packed_message'],
                 $source['uid'], $source['gamets_truncated'], $source['classifier'], $source['scope'] ?? null]);
-        return !empty($saved['rowid']) && intval($saved['episode_count']) === count($episodes);
     } catch (Throwable $e) {
         Logger::warn('Memory episode save failed; source remains retryable.');
         return false;
     }
+    if (empty($saved['rowid']) || intval($saved['episode_count']) !== count($episodes)) return false;
+    // The first success after an outage retries older long-failing batches now, once, rather than up to
+    // 6 hours later, so NPC memories do not move past batches that only failed because summaries were down.
+    if ($source['classifier'] === 'dialogue') {
+        $db->fetchOne("UPDATE memory_summary p SET summary_retry_at=now()
+            WHERE p.summary IS NULL AND p.source_rowid IS NULL AND p.classifier='dialogue'
+              AND p.summary_failures >= 5 AND p.summary_retry_at > now() AND p.gamets_truncated < $1
+              AND NOT EXISTS (SELECT 1 FROM memory_summary s WHERE s.summary IS NOT NULL AND s.source_rowid IS NULL
+                  AND s.classifier='dialogue' AND s.rowid <> $2 AND s.gamets_truncated > p.gamets_truncated)",
+            [intval($source['gamets_truncated']), intval($source['rowid'])]);
+    }
+    return true;
 }
