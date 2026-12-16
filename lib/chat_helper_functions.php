@@ -3158,11 +3158,13 @@ function normalizePeoplePipeList($peopleNames)
  *
  * Additive only: no one already on the row is removed. Rows whose target suffix marks
  * them private ("whispering to", "speaking privately to") are left as written.
+ * The Narrator's lines are never widened. With $privateMode (WHISPER or CLOSE mode at
+ * _speech time), rows without an explicit target suffix are also left as written.
  * Names are compared without state suffixes, so "Lucia" does not duplicate "Lucia (busy)".
  *
  * @return int rows changed
  */
-function chimWidenChatPeopleFromSpeech(array $rowIds, string $heardPipe): int
+function chimWidenChatPeopleFromSpeech(array $rowIds, string $heardPipe, bool $privateMode = false): int
 {
     global $db;
     $heard = parsePeoplePipeList($heardPipe);
@@ -3177,7 +3179,7 @@ function chimWidenChatPeopleFromSpeech(array $rowIds, string $heardPipe): int
     $turns = [];
     foreach ((array)$matched as $m) {
         $speaker = trim((string)strstr((string)($m["data"] ?? ""), ":", true));
-        if ($speaker !== "") {
+        if ($speaker !== "" && strcasecmp($speaker, "The Narrator") !== 0) {
             $turns[intval($m["gamets"]) . "|" . intval($m["ts"]) . "|" . $speaker] = [intval($m["gamets"]), intval($m["ts"]), $speaker];
         }
     }
@@ -3192,6 +3194,9 @@ function chimWidenChatPeopleFromSpeech(array $rowIds, string $heardPipe): int
     }
     foreach ((array)$rows as $row) {
         if (preg_match('/\((?:whispering|speaking privately) to [^)]*\)\s*$/i', (string)($row["data"] ?? ""))) {
+            continue;
+        }
+        if ($privateMode && !extractTalkTargetMetadata($row["data"] ?? "")["hasExplicitTarget"]) {
             continue;
         }
         $people = parsePeoplePipeList($row["people"] ?? "");

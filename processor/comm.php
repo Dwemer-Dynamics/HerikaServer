@@ -841,7 +841,7 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
 
             // Everyone the plugin heard this NPC line reach joins the line's people (additive).
             if (!$isPlayerSpeech && $hasAuthoritativeSpeechAudience && !empty($matchedUtteranceRowIds)) {
-                $widenedRows = chimWidenChatPeopleFromSpeech($matchedUtteranceRowIds, $companionsReformatStr);
+                $widenedRows = chimWidenChatPeopleFromSpeech($matchedUtteranceRowIds, $companionsReformatStr, in_array($chimMode, ["WHISPER", "CLOSE"], true));
                 if ($widenedRows > 0) {
                     Logger::info("[SPATIAL_SCOPE] _speech widened people on {$widenedRows} chat row(s) for {$speechUtteranceId}");
                 }
