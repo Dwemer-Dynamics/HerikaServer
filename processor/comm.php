@@ -1949,8 +1949,11 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
 
             error_log(print_r($splitNameBase, true));
             // Patch to get location name from coords. Can help with "Fake" locations.
-            if (($splitNameBase[8] ?? '') == "1" 
-            || (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"]))) {
+            // Interior positions are cell-local and samples without a worldspace cannot be placed on the
+            // world map, so keep the reported location instead of matching an unrelated nearby one.
+            $canMatchWorldLocation = ($splitNameBase[7] ?? '') != "1" && trim($splitNameBase[6] ?? '') !== '';
+            if ($canMatchWorldLocation && (($splitNameBase[8] ?? '') == "1"
+            || (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"])))) {
                 $pointLiteral = '(' . $splitNameBase[1] . ',' . $splitNameBase[2] . ')';
 
                 if (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"])) {
