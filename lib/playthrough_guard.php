@@ -52,12 +52,11 @@ function pgr_clock($conn): int {
     return (int)pg_fetch_result(pth_query($conn, 'SELECT COALESCE(MAX(gamets),0) FROM public.eventlog WHERE gamets>0'),0,0);
 }
 
-function pgr_required($conn, int $previous, int $incoming, string $event = ''): bool {
+function pgr_required($conn, int $previous, int $incoming): bool {
     if ($incoming <= 0 || $previous <= $incoming) return false;
-    $settings = ptp_backup_settings($conn);
-    if ($event === 'init' && $settings['any_older_load']) return true;
+    $days = ptp_backup_settings($conn)['min_days'];
     $unit = ptp_product()['meta'] === 'stobe_meta' ? 86400 : 10000000;
-    return ($previous - $incoming) >= $settings['min_days'] * $unit;
+    return ($previous - $incoming) >= (int)round($days * $unit);
 }
 
 // Capture, its manager entry and operation ID commit together.
@@ -107,7 +106,7 @@ function pgr_before_rollback(int $previous, int $incoming, string $event = ''): 
     try {
         $conn = ptp_connect();
         if (!$conn) throw new RuntimeException('Cannot connect to create the recovery save.');
-        if (!pgr_required($conn,$previous,$incoming,$event)) { pg_close($conn); return 0; }
+        if (!pgr_required($conn,$previous,$incoming)) { pg_close($conn); return 0; }
         ptr_runtime_enter();
         if (!ptr_lock($conn)) {
             $GLOBALS['pgr_skip_rollback'] = true;
@@ -116,7 +115,7 @@ function pgr_before_rollback(int $previous, int $incoming, string $event = ''): 
         }
         $locked = true;
         $previous = pgr_clock($conn);
-        if (!pgr_required($conn,$previous,$incoming,$event)) { ptr_unlock($conn); pg_close($conn); return 0; }
+        if (!pgr_required($conn,$previous,$incoming)) { ptr_unlock($conn); pg_close($conn); return 0; }
         $last = pgr_state();
         $recovered = $last && ($last['phase'] ?? '') !== 'complete';
         // Throttle only repeated rollback attempts; the triggering request continues normally.
@@ -136,7 +135,7 @@ function pgr_before_rollback(int $previous, int $incoming, string $event = ''): 
         pgr_store($state);
         ptp_record_backup($conn,$state['saved_id'],pgr_message('created'));
         $GLOBALS['pgr_sql_failed'] = false;
-        $GLOBALS['pgr_operation'] = ['state'=>$state, 'conn'=>$conn, 'recovered'=>$recovered];
+        $GLOBALS['pgr_operation'] = ['state'=>$state, 'conn'=>$conn, 'recovered'=>$recovered, 'event'=>$event];
         $previousHandler = null;
         $previousHandler = set_error_handler(static function ($severity,$message,$file,$line) use (&$previousHandler) {
             if (!empty($GLOBALS['pgr_operation']) && str_contains($message,'pg_')) $GLOBALS['pgr_sql_failed'] = true;
@@ -185,8 +184,28 @@ function pgr_complete(bool $success = true): bool {
         return false;
     }
     $conn = $operation['conn']; $meta = ptp_product()['meta'];
-    try { pth_query($conn,"UPDATE {$meta}.playthrough_profiles SET retention_pinned=false WHERE id=$1",[$operation['state']['saved_id']]); }
-    catch (Throwable $error) { error_log('Recovery save remains protected: ' . $error->getMessage()); }
+    try {
+        $id = $operation['state']['saved_id'];
+        pth_query($conn,"UPDATE {$meta}.playthrough_profiles SET retention_pinned=false WHERE id=$1",[$id]);
+        // Offer only the completed load, never a replayed HUD notice or a failed rollback.
+        $session = $_SERVER['HTTP_X_CHIM_PLAYTHROUGH'] ?? '';
+        if ($operation['event'] === 'init' && $session !== '' && !headers_sent()
+            && ($_SERVER['HTTP_X_CHIM_RECOVERY_PROMPT'] ?? '') === '1') {
+            $home = pth_state($conn);
+            foreach ($home['playthroughs'] as $copy) {
+                if ($copy['id'] !== $id || $copy['kind'] !== 'dragon_break' || !$copy['can_delete']) continue;
+                $ticket = bin2hex(random_bytes(16));
+                // Only a new load offer supersedes this one. Death captures have no prompt.
+                ptr_write($conn, 'PLAYTHROUGH_RECOVERY_OFFER', [
+                    'id'=>$operation['state']['id'], 'saved_id'=>$id, 'expires'=>time()+900,
+                    'proof'=>hash('sha256', $ticket . ':' . $session),
+                    'expected_token'=>$home['token'], 'delete_token'=>$copy['delete_token'],
+                ]);
+                header('X-CHIM-Recovery: ' . $ticket);
+                break;
+            }
+        }
+    } catch (Throwable $error) { error_log('Could not finalize recovery save: ' . $error->getMessage()); }
     $operation['state']['phase'] = 'complete';
     $operation['state']['completed_at'] = time();
     $operation['state']['notice'] = $operation['recovered'] ? 'resumed' : 'created';

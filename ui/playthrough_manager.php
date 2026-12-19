@@ -546,7 +546,7 @@ $csrfField = '<input type="hidden" name="csrf_token" value="'.h($csrfToken).'">'
                 • <strong>Active playthrough</strong> = the CHIM data you are using now.<br>
                 • <strong>Playthrough Saves</strong> = saved copies of your CHIM data.<br>
                 • <strong>Restore</strong> = updates the active Playthrough Save with your current progress, then loads the selected save. Restoring is blocked if no active save is found.<br>
-                • <strong>Automatic Rollback Saves</strong> = copies made before loading an older game save. Choose a minimum number of game days or cover every older load below.<br>
+                • <strong>Automatic Rollback Saves</strong> = copies made when you load an older game save. Choose how many game days behind below.<br>
                 <span class="help-text">Playthrough Saves contain mod data only. Keep the matching Skyrim saves too.</span>
             </div>
         </div>

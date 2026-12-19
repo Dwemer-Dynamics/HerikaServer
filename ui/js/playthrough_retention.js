@@ -53,19 +53,19 @@
     function render(state) {
         host.replaceChildren();
         const backup = node('form'), auto = group(backup,'Automatic Playthrough Saves');
-        const days = field(auto,'min_days','Game days behind',state.backup_settings.min_days,'number',1,3650);
-        const slider = node('input'); slider.type='range'; slider.min='1'; slider.max='3650'; slider.step='1';
+        const days = field(auto,'min_days','Game days behind',state.backup_settings.min_days,'number',0.01,3650);
+        days.step = 'any';
+        days.parentElement.after(node('p','Use a fraction for short rollbacks, such as 0.5 for half a day. On older loads, CHIM saves a copy and asks whether to keep it.'));
+        const slider = node('input'); slider.type='range'; slider.min='0.01'; slider.max='3650'; slider.step='0.01';
         slider.value=days.value; slider.setAttribute('aria-label','Game days behind slider');
         slider.style.maxWidth='24rem'; slider.style.width='100%';
         days.parentElement.before(slider);
         slider.addEventListener('input',()=>{days.value=slider.value;});
         days.addEventListener('input',()=>{if(days.checkValidity())slider.value=days.value;});
-        const anyOlder = field(auto,'any_older_load','Save before loading any older game save',state.backup_settings.any_older_load,'checkbox');
-        anyOlder.parentElement.after(node('p','CHIM saves a separate copy even below the day threshold, then rolls back as usual. Extra copies use more storage.'));
         if (state.last_backup?.status === 'failed') auto.append(node('p',state.last_backup.message || 'Automatic Playthrough Save failed. Check the server log.'));
         auto.append(button('Save settings',async () => {
             if (!backup.reportValidity()) return;
-            await request('save_backup',{enabled:'1',min_days:days.value,any_older_load:anyOlder.checked ? '1' : '0'}); await load(); status.textContent = 'Automatic save settings saved.';
+            await request('save_backup',{enabled:'1',min_days:days.value}); await load(); status.textContent = 'Automatic save settings saved.';
         })); host.append(backup);
         const form = node('form'), area = node('div'), storage = state.storage;
         const size = bytes => {

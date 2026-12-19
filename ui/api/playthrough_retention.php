@@ -35,10 +35,6 @@ try {
     $response = ['ok' => true];
     if ($action === 'save_backup') {
         $settings = ptp_validate_backup($_POST);
-        // Older clients only send the day threshold. Keep an existing opt-in intact.
-        if (!array_key_exists('any_older_load', $_POST)) {
-            $settings['any_older_load'] = ptp_backup_settings($conn)['any_older_load'];
-        }
         ptr_query($conn, 'BEGIN');
         ptr_ensure_schema($conn);
         ptr_write($conn, 'PLAYTHROUGH_SAVE_POLICY', $settings);
