@@ -190,8 +190,11 @@ function ptr_preview($conn, array $settings, ?string $category = null): array {
         }
     }
     if ($settings['playthroughs_enabled'] && $settings['playthrough_keep'] > 0) {
+        // Leave the latest unanswered recovery copy available in Playthrough Saves.
+        $offered = ptr_read($conn, 'PLAYTHROUGH_RECOVERY_OFFER', [])['saved_id'] ?? 0;
         $seen = 0;
         foreach (ptr_profiles($conn) as $profile) {
+            if ((int)$profile['id'] === $offered) continue;
             if (!$profile['automatic']) continue;
             $seen++;
             if ($seen <= $settings['playthrough_keep'] || $profile['is_active'] || $profile['is_default'] || $profile['pinned']) continue;
