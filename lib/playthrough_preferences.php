@@ -37,8 +37,12 @@ function ptp_validate_backup(array $input): array {
     if ($days === false || $days < 1 || $days > 3650) {
         throw new InvalidArgumentException('Choose a rollback threshold from 1 to 3650 in-game days.');
     }
+    $anyOlderLoad = $input['any_older_load'] ?? false;
+    if (!in_array($anyOlderLoad, [true, false, 0, 1, '0', '1'], true)) {
+        throw new InvalidArgumentException('Choose whether to save before every older load.');
+    }
     // Automatic rollback saves are mandatory; ignore retired off values from older clients and settings.
-    return ['enabled'=>true, 'min_days'=>$days];
+    return ['enabled'=>true, 'min_days'=>$days, 'any_older_load'=>(bool)$anyOlderLoad];
 }
 
 function ptp_backup_settings($conn): array {

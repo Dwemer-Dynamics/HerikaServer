@@ -52,11 +52,12 @@ function pgr_clock($conn): int {
     return (int)pg_fetch_result(pth_query($conn, 'SELECT COALESCE(MAX(gamets),0) FROM public.eventlog WHERE gamets>0'),0,0);
 }
 
-function pgr_required($conn, int $previous, int $incoming): bool {
+function pgr_required($conn, int $previous, int $incoming, string $event = ''): bool {
     if ($incoming <= 0 || $previous <= $incoming) return false;
-    $days = ptp_backup_settings($conn)['min_days'];
+    $settings = ptp_backup_settings($conn);
+    if ($event === 'init' && $settings['any_older_load']) return true;
     $unit = ptp_product()['meta'] === 'stobe_meta' ? 86400 : 10000000;
-    return ($previous - $incoming) >= $days * $unit;
+    return ($previous - $incoming) >= $settings['min_days'] * $unit;
 }
 
 // Capture, its manager entry and operation ID commit together.
@@ -97,7 +98,7 @@ function pgr_capture($conn, array &$state): int {
 }
 
 // A failed capture skips this rollback only. The shared lease still protects manual switching.
-function pgr_before_rollback(int $previous, int $incoming): int {
+function pgr_before_rollback(int $previous, int $incoming, string $event = ''): int {
     if (!empty($GLOBALS['pgr_skip_rollback'])) return -1;
     if (!empty($GLOBALS['pgr_operation'])) return (int)$GLOBALS['pgr_operation']['state']['saved_id'];
     if ($incoming <= 0 || $previous <= $incoming) return 0;
@@ -106,7 +107,7 @@ function pgr_before_rollback(int $previous, int $incoming): int {
     try {
         $conn = ptp_connect();
         if (!$conn) throw new RuntimeException('Cannot connect to create the recovery save.');
-        if (!pgr_required($conn,$previous,$incoming)) { pg_close($conn); return 0; }
+        if (!pgr_required($conn,$previous,$incoming,$event)) { pg_close($conn); return 0; }
         ptr_runtime_enter();
         if (!ptr_lock($conn)) {
             $GLOBALS['pgr_skip_rollback'] = true;
@@ -115,7 +116,7 @@ function pgr_before_rollback(int $previous, int $incoming): int {
         }
         $locked = true;
         $previous = pgr_clock($conn);
-        if (!pgr_required($conn,$previous,$incoming)) { ptr_unlock($conn); pg_close($conn); return 0; }
+        if (!pgr_required($conn,$previous,$incoming,$event)) { ptr_unlock($conn); pg_close($conn); return 0; }
         $last = pgr_state();
         $recovered = $last && ($last['phase'] ?? '') !== 'complete';
         // Throttle only repeated rollback attempts; the triggering request continues normally.
@@ -234,7 +235,7 @@ function pgr_http_preflight(string $endpoint): void {
             try { $previous = pgr_clock($conn); }
             catch (Throwable $error) { $previous = 0; $GLOBALS['pgr_skip_rollback'] = true; pgr_notice(['id'=>str_repeat('0',32)],'failed'); }
             finally { pg_close($conn); }
-            pgr_before_rollback($previous,$incoming);
+            pgr_before_rollback($previous,$incoming,$event);
         } else {
             $GLOBALS['pgr_skip_rollback'] = true;
             pgr_notice(['id'=>str_repeat('0',32)],'failed');
