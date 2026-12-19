@@ -13,7 +13,7 @@ function restoreRollbackHistory($conn, string $schema, array $offer): void {
         throw new RuntimeException('Another save is loading.');
     }
     $load = pg_fetch_assoc(pth_query($conn,
-        "SELECT rowid,gamets FROM public.eventlog WHERE type='init' ORDER BY rowid DESC LIMIT 1"));
+        "SELECT rowid,gamets FROM public.eventlog WHERE type IN ('init','playerdied') ORDER BY rowid DESC LIMIT 1"));
     if (!$load || $load['rowid'] !== ($offer['load_rowid'] ?? null) || (int)$load['gamets'] !== $target) {
         throw new RuntimeException('Another save has loaded.');
     }
