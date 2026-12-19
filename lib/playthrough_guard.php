@@ -97,10 +97,28 @@ function pgr_capture($conn, array &$state): int {
 }
 
 // A failed capture skips this rollback only. The shared lease still protects manual switching.
-function pgr_before_rollback(int $previous, int $incoming, string $event = ''): int {
+function pgr_before_rollback(int $previous, int $incoming, string $event = '', $loadConn = null): int {
     if (!empty($GLOBALS['pgr_skip_rollback'])) return -1;
     if (!empty($GLOBALS['pgr_operation'])) return (int)$GLOBALS['pgr_operation']['state']['saved_id'];
-    if ($incoming <= 0 || $previous <= $incoming) return 0;
+    if ($incoming <= 0) return 0;
+    // Even a below-threshold load prunes several tables. Serialize the entire prune with
+    // recovery, including the gap before init is recorded. Release on completion or exit.
+    if (in_array($event, ['init','playerdied'], true) && !isset($GLOBALS['pgr_load_conn'])) {
+        try {
+            $loadConn ??= ptp_connect();
+            if (!$loadConn) throw new RuntimeException('Load database unavailable.');
+            pth_query($loadConn, "SET lock_timeout='8s'");
+            pth_query($loadConn, "SELECT pg_advisory_lock(hashtext('chim_rollback_history'))");
+            $GLOBALS['pgr_load_conn'] = $loadConn;
+            $previous = pgr_clock($loadConn);
+        } catch (Throwable $error) {
+            error_log('Could not start rollback: ' . $error->getMessage());
+            pgr_notice(['id'=>str_repeat('0',32)],'failed');
+            $GLOBALS['pgr_skip_rollback'] = true;
+            return -1;
+        }
+    }
+    if ($previous <= $incoming) return 0;
     $conn = null; $locked = false;
     $state = ['id'=>bin2hex(random_bytes(16)), 'previous'=>$previous, 'target'=>$incoming, 'saved_id'=>0, 'phase'=>'saving'];
     try {
@@ -177,6 +195,17 @@ function pgr_fail(string $reason): void {
 }
 
 function pgr_complete(bool $success = true): bool {
+    try {
+        return pgr_finish_capture($success);
+    } finally {
+        if (isset($GLOBALS['pgr_load_conn'])) {
+            pg_close($GLOBALS['pgr_load_conn']);
+            unset($GLOBALS['pgr_load_conn']);
+        }
+    }
+}
+
+function pgr_finish_capture(bool $success): bool {
     $operation = $GLOBALS['pgr_operation'] ?? null;
     if (!$operation) return empty($GLOBALS['pgr_skip_rollback']);
     if (!$success || !empty($GLOBALS['pgr_sql_failed'])) {
@@ -190,7 +219,12 @@ function pgr_complete(bool $success = true): bool {
         // Offer only the completed load, never a replayed HUD notice or a failed rollback.
         $session = $_SERVER['HTTP_X_CHIM_PLAYTHROUGH'] ?? '';
         if ($operation['event'] === 'init' && $session !== '' && !headers_sent()
-            && ($_SERVER['HTTP_X_CHIM_RECOVERY_PROMPT'] ?? '') === '1') {
+            && ($_SERVER['HTTP_X_CHIM_RECOVERY_PROMPT'] ?? '') === '2') {
+            // Even legacy sessions can load another save without triggering a new snapshot.
+            $target = $operation['state']['target'];
+            $load = pg_fetch_assoc(pth_query($conn,
+                "SELECT rowid FROM public.eventlog WHERE type='init' AND gamets=$1 ORDER BY rowid DESC LIMIT 1", [$target]));
+            if (!$load) throw new RuntimeException('The completed load could not be identified.');
             $home = pth_state($conn);
             foreach ($home['playthroughs'] as $copy) {
                 if ($copy['id'] !== $id || $copy['kind'] !== 'dragon_break' || !$copy['can_delete']) continue;
@@ -198,6 +232,7 @@ function pgr_complete(bool $success = true): bool {
                 // Only a new load offer supersedes this one. Death captures have no prompt.
                 ptr_write($conn, 'PLAYTHROUGH_RECOVERY_OFFER', [
                     'id'=>$operation['state']['id'], 'saved_id'=>$id, 'expires'=>time()+900,
+                    'target'=>$target, 'load_rowid'=>$load['rowid'],
                     'proof'=>hash('sha256', $ticket . ':' . $session),
                     'expected_token'=>$home['token'], 'delete_token'=>$copy['delete_token'],
                 ]);
@@ -251,10 +286,8 @@ function pgr_http_preflight(string $endpoint): void {
         $conn = ptp_connect();
         if ($conn) {
             pas_guard($conn, true);
-            try { $previous = pgr_clock($conn); }
-            catch (Throwable $error) { $previous = 0; $GLOBALS['pgr_skip_rollback'] = true; pgr_notice(['id'=>str_repeat('0',32)],'failed'); }
-            finally { pg_close($conn); }
-            pgr_before_rollback($previous,$incoming,$event);
+            // Hand the connection to the load guard so its lock spans bootstrap and pruning.
+            pgr_before_rollback(0, $incoming, $event, $conn);
         } else {
             $GLOBALS['pgr_skip_rollback'] = true;
             pgr_notice(['id'=>str_repeat('0',32)],'failed');
