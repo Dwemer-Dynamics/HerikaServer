@@ -69,22 +69,39 @@ function chimBuildLatestDiaryContextBlock(string $npcName, array $profileData): 
         return '';
     }
 
+    return chimLatestDiaryEntryBlock($safeNpcName);
+}
+
+// Diary writing needs the last actual entry on this timeline, independent of dialogue recall.
+function chimLatestDiaryEntryBlock(string $npcName, ?int $writingAt = null): string
+{
     $db = $GLOBALS['db'] ?? null;
     if (!is_object($db) || !method_exists($db, 'fetchOne') || !method_exists($db, 'escape')) {
         return '';
     }
 
     try {
-        $escapedName = $db->escape($safeNpcName);
+        $escapedName = $db->escape(trim($npcName));
+        $fields = 'topic, content';
+        $filter = '';
+        if ($writingAt !== null) {
+            // The diary stores names only. Skip ambiguous owners, letters and Background Life notes.
+            $fields = 'right(content, 1800) AS content';
+            $filter = "AND gamets <= {$writingAt}
+                       AND tags IN ('Auto-diary,diary', 'Auto-diary,goodnight', 'Auto-diary,waitstart', 'Nearby-diary,manual_nearby')
+                       AND btrim(content) <> ''
+                       AND (SELECT count(*) FROM core_npc_master WHERE lower(trim(npc_name)) = lower('{$escapedName}')) = 1";
+        }
         $entry = $db->fetchOne(
-            "SELECT topic, content
+            "SELECT {$fields}
              FROM diarylog
              WHERE lower(trim(people)) = lower('{$escapedName}')
+             {$filter}
              ORDER BY gamets DESC, localts DESC, rowid DESC
              LIMIT 1"
         );
     } catch (Throwable $e) {
-        Logger::warn("[LATEST_DIARY_CONTEXT] Unable to load diary context for {$safeNpcName}: " . $e->getMessage());
+        Logger::warn("[LATEST_DIARY_CONTEXT] Unable to load diary context for {$npcName}: " . $e->getMessage());
         return '';
     }
 
