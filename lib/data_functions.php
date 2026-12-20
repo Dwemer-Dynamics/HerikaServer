@@ -2681,12 +2681,12 @@ function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $t
     {$removeBooks} {$sqlfilter} {$ext_sqlfilter1}
     ".(($b_actor) ? "
     AND (
-     people like '%|$actorEscaped|%'
-     or people like '$actorEscaped'
-     or people like '%|$actorEscaped (busy)|%'
-     or people like '%|$actorEscaped (hostile)|%'
-     or people like '%|$actorEscaped (in combat)|%'
-     or people like '%|$actorEscaped (restrained)|%'
+     position('|$actorEscaped|' in people) > 0
+     or people = '$actorEscaped'
+     or position('|$actorEscaped (busy)|' in people) > 0
+     or position('|$actorEscaped (hostile)|' in people) > 0
+     or position('|$actorEscaped (in combat)|' in people) > 0
+     or position('|$actorEscaped (restrained)|' in people) > 0
      or type='info_timeforward'
      
     )

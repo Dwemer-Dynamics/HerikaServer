@@ -1938,6 +1938,13 @@ function getLocationsNearNpcCoords($npcName)
     $x = floatval($x);
     $y = floatval($y);
 
+    // Interior samples hold cell-local raw positions, or 0,0 when no exterior marker was found.
+    // Neither can be compared with world-map locations.
+    if (($lastCoords['in_interior'] ?? '') == "1"
+        && (($lastCoords['real_coords'] ?? '') == "1" || ($x == 0.0 && $y == 0.0))) {
+        return [];
+    }
+
     $db = $GLOBALS['db'];
     $pointLiteral = '(' . $x . ',' . $y . ')';
     $pointEsc = $db->escape($pointLiteral);
