@@ -53,8 +53,10 @@
     function render(state) {
         host.replaceChildren();
         const backup = node('form'), auto = group(backup,'Automatic Playthrough Saves');
-        const days = field(auto,'min_days','Game days behind',state.backup_settings.min_days,'number',1,3650);
-        const slider = node('input'); slider.type='range'; slider.min='1'; slider.max='3650'; slider.step='1';
+        const days = field(auto,'min_days','Game days behind',state.backup_settings.min_days,'number',0.01,3650);
+        days.step = 'any';
+        days.parentElement.after(node('p','Use a fraction for short rollbacks, such as 0.5 for half a day. On older loads, CHIM saves a copy and asks whether to keep it.'));
+        const slider = node('input'); slider.type='range'; slider.min='0.01'; slider.max='3650'; slider.step='0.01';
         slider.value=days.value; slider.setAttribute('aria-label','Game days behind slider');
         slider.style.maxWidth='24rem'; slider.style.width='100%';
         days.parentElement.before(slider);

@@ -33,9 +33,9 @@ function ptp_connect() {
 }
 
 function ptp_validate_backup(array $input): array {
-    $days = filter_var($input['min_days'] ?? null, FILTER_VALIDATE_INT);
-    if ($days === false || $days < 1 || $days > 3650) {
-        throw new InvalidArgumentException('Choose a rollback threshold from 1 to 3650 in-game days.');
+    $days = filter_var($input['min_days'] ?? null, FILTER_VALIDATE_FLOAT);
+    if ($days === false || !is_finite($days) || $days < 0.01 || $days > 3650) {
+        throw new InvalidArgumentException('Choose a rollback threshold from 0.01 to 3650 in-game days.');
     }
     // Automatic rollback saves are mandatory; ignore retired off values from older clients and settings.
     return ['enabled'=>true, 'min_days'=>$days];

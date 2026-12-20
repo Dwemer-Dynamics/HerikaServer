@@ -135,11 +135,11 @@ if ($gameRequest[0] == "init") { // Reset responses if init sent (Think about th
     $now = time();
 
     error_log("[INIT] Should delete everthing after {$gameRequest[2]}");
-    // Dragon Break automatic playthrough save: detect a large rollback and save before pruning.
+    // Reuse the preflight save or apply the load policy before pruning.
     try {
         $prevGamets = DataLastKnownGameTS();
         $incomingGamets = intval($gameRequest[2]);
-        $playthroughId = dragon_break_playthrough_if_needed($prevGamets, $incomingGamets);
+        $playthroughId = dragon_break_playthrough_if_needed($prevGamets, $incomingGamets, $gameRequest[0]);
         if ($playthroughId > 0) {
             Logger::info("DragonBreak: Created playthrough id {$playthroughId} prior to rollback prune");
         }
@@ -1231,7 +1231,7 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
     try {
         $prevGamets = DataLastKnownGameTS();
         $incomingGamets = intval($gameRequest[2]);
-        $playthroughId = dragon_break_playthrough_if_needed($prevGamets, $incomingGamets);
+        $playthroughId = dragon_break_playthrough_if_needed($prevGamets, $incomingGamets, $gameRequest[0]);
         if ($playthroughId > 0) {
             Logger::info("DragonBreak: Created playthrough id {$playthroughId} prior to death rollback prune");
         }
@@ -1949,8 +1949,11 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
 
             error_log(print_r($splitNameBase, true));
             // Patch to get location name from coords. Can help with "Fake" locations.
-            if (($splitNameBase[8] ?? '') == "1" 
-            || (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"]))) {
+            // Interior positions are cell-local and samples without a worldspace cannot be placed on the
+            // world map, so keep the reported location instead of matching an unrelated nearby one.
+            $canMatchWorldLocation = ($splitNameBase[7] ?? '') != "1" && trim($splitNameBase[6] ?? '') !== '';
+            if ($canMatchWorldLocation && (($splitNameBase[8] ?? '') == "1"
+            || (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"])))) {
                 $pointLiteral = '(' . $splitNameBase[1] . ',' . $splitNameBase[2] . ')';
 
                 if (($splitNameBase[8] ?? '') == "0" && in_array(strtolower($splitNameBase[6] ?? ''), ["whiterun","solitude","riften","windhelm","markarth"])) {

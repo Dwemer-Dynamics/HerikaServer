@@ -14,7 +14,7 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 			$row = $GLOBALS["db"]->fetchOne("SELECT api_key FROM core_api_badge WHERE lower(label)='openai' LIMIT 1");
 			if (is_array($row) && !empty($row['api_key'])) $apiKey = trim($row['api_key']);
 		} catch (Throwable $_e) {}
-		if ($apiKey === '') $apiKey = $GLOBALS["TTS"]["openai"]["API_KEY"];
+		if ($apiKey === '') $apiKey = trim((string)($GLOBALS["TTS"]["openai"]["API_KEY"] ?? ''));
 
 		// Cache 
 		if (!isset($GLOBALS["AVOID_TTS_CACHE"]))
@@ -28,10 +28,10 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 		$apiKey = ApiBadge::dispatchSecret($GLOBALS['DDISTRO_TTS_CONNECTOR'] ?? [], $apiKey, 'llm', $url, 'OpenAI');
 
 	// Request headers
-	$headers = array(
-		"Authorization: Bearer $apiKey",
-		'Content-Type: application/json'
-	);
+	$headers = ['Content-Type: application/json'];
+	if (trim($apiKey) !== '') {
+		$headers[] = "Authorization: Bearer $apiKey";
+	}
 	
 	// Determine voice to use
 	$voice = $GLOBALS["TTS"]["openai"]["voice"];

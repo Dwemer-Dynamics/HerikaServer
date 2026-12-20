@@ -8,7 +8,7 @@ require_once(__DIR__ . DIRECTORY_SEPARATOR . 'playthrough_retention.php');
 
 /**
  * Dragon Break automatic playthrough save helper.
- * Saves a playthrough in chim_meta when a large rollback is detected.
+ * Saves a playthrough in chim_meta when the rollback policy requires it.
  */
 
 function dragon_break_is_enabled() {
@@ -154,9 +154,9 @@ function dragon_break_create_playthrough($name, $notes) {
  * Compose a Dragon Break playthrough name and create it if not present.
  * Returns playthrough id (existing or newly created), or 0.
  */
-function dragon_break_playthrough_if_needed($prevGamets, $incomingGamets) {
+function dragon_break_playthrough_if_needed($prevGamets, $incomingGamets, string $event = '') {
     require_once __DIR__ . '/playthrough_guard.php';
-    return pgr_before_rollback((int)$prevGamets, (int)$incomingGamets);
+    return pgr_before_rollback((int)$prevGamets, (int)$incomingGamets, $event);
 }
 
 ?>
