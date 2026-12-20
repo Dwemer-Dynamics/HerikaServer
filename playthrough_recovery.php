@@ -37,9 +37,13 @@ function restoreRollbackHistory($conn, string $schema, array $offer): void {
         $cutoff = in_array($table, ['memory','memory_summary'], true) ? '>' : '>=';
         $filter = "s.$clock $cutoff $1";
         if ($table === 'eventlog') {
+            // A cancelled stream may close before the client receives the ID to abort.
+            // Keep legacy lines, but require playback evidence for identified in-flight chat.
             $filter .= " AND (s.type IN ('inputtext','inputtext_s','ginputtext','ginputtext_s',
                 'narrator_inputtext','chat_background','innerchat') OR
-                (s.type='chat' AND COALESCE(s.delivery_state,'spoken') IN ('spoken','emitted')))";
+                (s.type='chat' AND (COALESCE(s.delivery_state,'spoken')='spoken' OR
+                    (s.delivery_state='emitted' AND (COALESCE(s.utterance_id,'')='' OR
+                        s.utterance_id IN (SELECT utterance_id FROM $schema.speech WHERE gamets >= $1))))))";
         }
         $columns = $values = [];
         foreach (ptx_columns($conn, 'public', $table) as $column) {

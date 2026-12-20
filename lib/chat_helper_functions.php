@@ -84,7 +84,10 @@ function chimLatestDiaryEntryBlock(string $npcName, ?int $writingAt = null): str
         $escapedName = $db->escape(trim($npcName));
         $fields = 'topic, content';
         $filter = '';
+        $order = 'gamets DESC, localts DESC, rowid DESC';
         if ($writingAt !== null) {
+            // Recovery rewinds game time but preserves when diary entries were written.
+            $order = 'localts DESC, rowid DESC';
             // The diary stores names only. Skip ambiguous owners, letters and Background Life notes.
             $fields = 'right(content, 1800) AS content';
             $filter = "AND gamets <= {$writingAt}
@@ -97,7 +100,7 @@ function chimLatestDiaryEntryBlock(string $npcName, ?int $writingAt = null): str
              FROM diarylog
              WHERE lower(trim(people)) = lower('{$escapedName}')
              {$filter}
-             ORDER BY gamets DESC, localts DESC, rowid DESC
+             ORDER BY {$order}
              LIMIT 1"
         );
     } catch (Throwable $e) {
