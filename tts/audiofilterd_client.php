@@ -38,12 +38,14 @@ function processAudio(
     $socket = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, 5);
     if ($socket === false) {
         throw new RuntimeException(
-            "Failed to connect to daemon: {$errstr} ({$errno})"
+            "Failed to connect to daemon (errno {$errno})"
         );
     }
 
-    fwrite($socket, $request);
-    stream_socket_shutdown($socket, STREAM_SHUT_WR);
+    if (@fwrite($socket, $request) !== strlen($request) || !@stream_socket_shutdown($socket, STREAM_SHUT_WR)) {
+        fclose($socket);
+        throw new RuntimeException('Failed to send request to daemon');
+    }
 
     $responseJson = stream_get_contents($socket);
     fclose($socket);
@@ -57,11 +59,13 @@ function processAudio(
         throw new RuntimeException('Invalid JSON response from daemon');
     }
 
-    $error = $response['error'] ?? ['code' => -1, 'message' => 'missing error field'];
-    if (($error['code'] ?? -1) !== 0) {
-        throw new RuntimeException(
-            "Daemon error {$error['code']}: {$error['message']}"
-        );
+    // Only expose a numeric code to logs, never a daemon-supplied message.
+    $code = $response['error']['code'] ?? null;
+    if (!is_int($code)) {
+        throw new RuntimeException('Missing or invalid daemon status');
+    }
+    if ($code !== 0) {
+        throw new RuntimeException("Daemon error {$code}");
     }
 
     $outputBase64 = $response['audio_base64'] ?? null;
@@ -74,16 +78,16 @@ function processAudio(
         throw new RuntimeException('Failed to decode output audio');
     }
 
-    if (@file_put_contents($outputFilenameWithPath, $outputAudio) === false) {
-        throw new RuntimeException(
-            "Failed to write output file: {$outputFilenameWithPath}"
-        );
+    if (strlen($outputAudio) <= 44 || substr($outputAudio, 0, 4) !== 'RIFF' || substr($outputAudio, 8, 4) !== 'WAVE') {
+        throw new RuntimeException('Invalid output WAV from daemon');
+    }
+    if (@file_put_contents($outputFilenameWithPath, $outputAudio) !== strlen($outputAudio)) {
+        throw new RuntimeException('Failed to write processed audio');
     }
 
     return true;
 }
 
-error_log("[AUDIOFILTERD] Loaded audiofilterd_client.php");
 // Keep the original command-line behaviour for quick testing.
 if (PHP_SAPI === 'cli' && isset($argv[0]) && realpath($argv[0]) === realpath(__FILE__)) {
     if ($argc < 2) {
