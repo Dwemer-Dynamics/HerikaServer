@@ -1,5 +1,29 @@
 <?php
 
+// Walk padded WAV chunks so metadata alone cannot be cached as speech.
+function audiofilterdHasWaveData(string $audio): bool
+{
+    $length = strlen($audio);
+    if ($length <= 44 || substr($audio, 0, 4) !== 'RIFF' || substr($audio, 8, 4) !== 'WAVE') {
+        return false;
+    }
+
+    $hasFormat = false;
+    for ($offset = 12; $offset + 8 <= $length; $offset += 8 + $size + ($size % 2)) {
+        $id = substr($audio, $offset, 4);
+        $size = unpack('V', $audio, $offset + 4)[1];
+        if ($offset + 8 + $size > $length) {
+            return false;
+        }
+        if ($id === 'fmt ') {
+            $hasFormat = $size >= 16;
+        } elseif ($id === 'data') {
+            return $hasFormat && $size > 0;
+        }
+    }
+    return false;
+}
+
 /**
  * Send audio to the local audiofilterd daemon and write the processed result
  * to disk.
@@ -42,13 +66,18 @@ function processAudio(
         );
     }
 
+    stream_set_timeout($socket, 5);
     if (@fwrite($socket, $request) !== strlen($request) || !@stream_socket_shutdown($socket, STREAM_SHUT_WR)) {
         fclose($socket);
         throw new RuntimeException('Failed to send request to daemon');
     }
 
-    $responseJson = stream_get_contents($socket);
+    $responseJson = @stream_get_contents($socket);
+    $timedOut = stream_get_meta_data($socket)['timed_out'];
     fclose($socket);
+    if ($timedOut) {
+        throw new RuntimeException('Timed out waiting for daemon response');
+    }
 
     if ($responseJson === false || $responseJson === '') {
         throw new RuntimeException('Empty response from daemon');
@@ -78,7 +107,7 @@ function processAudio(
         throw new RuntimeException('Failed to decode output audio');
     }
 
-    if (strlen($outputAudio) <= 44 || substr($outputAudio, 0, 4) !== 'RIFF' || substr($outputAudio, 8, 4) !== 'WAVE') {
+    if (!audiofilterdHasWaveData($outputAudio)) {
         throw new RuntimeException('Invalid output WAV from daemon');
     }
     if (@file_put_contents($outputFilenameWithPath, $outputAudio) !== strlen($outputAudio)) {
