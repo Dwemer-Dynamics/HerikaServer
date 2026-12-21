@@ -614,29 +614,15 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 		}
 
 
-		error_log(date("Ymd").'INSIDE TTS PID=' . getmypid());
-		error_log(date("Ymd").'INSIDE TTS FILTERS=' . print_r(
-			$GLOBALS['TTS_FFMPEG_FILTERS'] ?? 'MISSING',
-			true
-		));
-		// audio.cpp seems to ad a big silence at the beginnig
-		$isAudioCpp = pockettts_is_audio_cpp($endpoint);
-		if ($isAudioCpp) {
-			//$FFMPEG_FILTER='-filter:a "atrim=start=0.3,asetpts=PTS-STARTPTS"';
-			//$FFMPEG_FILTER='-filter:a "atempo=0.8"';
-			$FFMPEG_FILTER='';
-		} else {
-			if (is_array($GLOBALS["TTS_FFMPEG_FILTERS"])) {
+		$FFMPEG_FILTER = '';
+		if (is_array($GLOBALS["TTS_FFMPEG_FILTERS"] ?? null)) {
+			if (!pockettts_is_audio_cpp($endpoint)) {
 				$GLOBALS["TTS_FFMPEG_FILTERS"]["adelay"]="adelay=150|150";
-				
-			} 
+			}
+			if ($GLOBALS["TTS_FFMPEG_FILTERS"]) {
+				$FFMPEG_FILTER = '-af ' . escapeshellarg(implode(',', $GLOBALS["TTS_FFMPEG_FILTERS"]));
+			}
 		}
-
-		if (is_array($GLOBALS["TTS_FFMPEG_FILTERS"])) 
-			if (sizeof($GLOBALS["TTS_FFMPEG_FILTERS"])>0)
-				$FFMPEG_FILTER='-af "'.implode(",",$GLOBALS["TTS_FFMPEG_FILTERS"]).'"';
-			
-		
 
 		if (isset($GLOBALS["TTS"]["POCKETTTS"]["RESET"]) && $GLOBALS["TTS"]["POCKETTTS"]["RESET"]) {
 			pockettts_settings([]);
@@ -646,36 +632,51 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 		if ($response !== false ) {
 			// Handle the successful response
 			$size=strlen($response);
-			$oname=dirname((__FILE__)) . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "soundcache/" . md5(trim($stringforhash)) . "_o.wav";
-			$fname=dirname((__FILE__)) . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "soundcache/" . md5(trim($stringforhash)) . ".wav";
-			
-			file_put_contents($oname, $response); // Save the audio response to a file
-			$startTimeTrans = microtime(true);
-			//shell_exec("ffmpeg -y -i $oname  -af \"adelay=150|150,silenceremove=start_periods=1:start_silence=0.1:start_threshold=-25dB,areverse,silenceremove=start_periods=1:start_silence=0.1:start_threshold=-40dB,areverse,speechnorm=e=3:r=0.0001:l=1:p=0.75\" $fname 2>/dev/null >/dev/null");
-			//shell_exec("ffmpeg -y -i ".escapeshellarg($oname)."  $FFMPEG_FILTER ".escapeshellarg($fname)." 2>/dev/null >/dev/null");
-			try {
-				if (!processAudio(
-					$sourceBinaryData = $response,
-					$filters = [
-						[
-							'type' => 'trim_start',
-							'milliseconds' => 250.0,
-						]
-					],
-					$outputFilenameWithPath = $fname,
-					'/var/www/html/HerikaServer/tts/audiofilterd.sock'
-				)) {
-					throw new RuntimeException('Audio processing failed for PocketTTS response');
-				}
-			} catch (RuntimeException $e) {
-				Logger::error("Audio processing failed for PocketTTS response. ".__FILE__." ".__LINE__." ".__FUNCTION__);
-				$command = "ffmpeg -y -i ".escapeshellarg($oname)."  $FFMPEG_FILTER ".escapeshellarg($fname)." 2>/dev/null >/dev/null";
-				shell_exec($command);
-		        Logger::info("FFMPEG command executed: " . $command);
-
+			$cacheBase = dirname(__DIR__) . '/soundcache/' . md5(trim($stringforhash));
+			$sourcePath = $cacheBase . '_o.wav';
+			$cachePath = $cacheBase . '.wav';
+			// Publish only a completed result so a failed retry preserves the previous clip.
+			$temporaryPath = $cachePath . '.' . bin2hex(random_bytes(6)) . '.wav';
+			if ($size === 0 || @file_put_contents($sourcePath, $response) !== $size) {
+				Logger::error('PocketTTS could not save the source audio.');
+				return false;
 			}
-			
-			//error_log("ffmpeg -y -i $oname  $FFMPEG_FILTER $fname ".__FILE__." ".__LINE__." ".__FUNCTION__);
+
+			$startTimeTrans = microtime(true);
+			$socketPath = '/var/www/html/HerikaServer/tts/audiofilterd.sock';
+			$processed = false;
+			clearstatcache(true, $socketPath);
+			if (file_exists($socketPath)) {
+				try {
+					$processed = processAudio($response, [
+						['type' => 'trim_start', 'milliseconds' => 250.0],
+					], $temporaryPath, $socketPath);
+				} catch (RuntimeException $e) {
+					static $lastWarning = null;
+					if ($lastWarning !== $e->getMessage()) {
+						$lastWarning = $e->getMessage();
+						Logger::warn("PocketTTS audio filter failed ($lastWarning). Using local conversion.");
+					}
+				}
+			}
+
+			if (!$processed) {
+				// A filter can emit a header-only WAV and still exit successfully.
+				$command = 'ffmpeg -abort_on empty_output -y -i ' . escapeshellarg($sourcePath)
+					. " $FFMPEG_FILTER " . escapeshellarg($temporaryPath) . ' >/dev/null 2>&1';
+				exec($command, $unused, $exitCode);
+				if ($exitCode !== 0 || !is_file($temporaryPath) || filesize($temporaryPath) <= 44) {
+					@unlink($temporaryPath);
+					Logger::error("PocketTTS audio conversion failed (exit $exitCode).");
+					return false;
+				}
+			}
+			if (!@rename($temporaryPath, $cachePath)) {
+				@unlink($temporaryPath);
+				Logger::error('PocketTTS could not publish the processed audio.');
+				return false;
+			}
+
 			$endTimeTrans = microtime(true)-$startTimeTrans;
 			
 			$textString.=PHP_EOL.print_r($options,true);
@@ -691,7 +692,7 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 				$rootPath=dirname((__FILE__)) . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "soundcache/" ;
 				$tfolder=$rootPath."/$voice";
 				@mkdir($tfolder);
-				copy($fname,$tfolder."/".basename($fname));
+				copy($cachePath,$tfolder."/".basename($cachePath));
 
 			}
 			return "soundcache/" . md5(trim($stringforhash)) . ".wav";
