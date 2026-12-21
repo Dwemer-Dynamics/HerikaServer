@@ -1,5 +1,29 @@
 <?php
 
+// Walk padded WAV chunks so metadata alone cannot be cached as speech.
+function audiofilterdHasWaveData(string $audio): bool
+{
+    $length = strlen($audio);
+    if ($length <= 44 || substr($audio, 0, 4) !== 'RIFF' || substr($audio, 8, 4) !== 'WAVE') {
+        return false;
+    }
+
+    $hasFormat = false;
+    for ($offset = 12; $offset + 8 <= $length; $offset += 8 + $size + ($size % 2)) {
+        $id = substr($audio, $offset, 4);
+        $size = unpack('V', $audio, $offset + 4)[1];
+        if ($offset + 8 + $size > $length) {
+            return false;
+        }
+        if ($id === 'fmt ') {
+            $hasFormat = $size >= 16;
+        } elseif ($id === 'data') {
+            return $hasFormat && $size > 0;
+        }
+    }
+    return false;
+}
+
 /**
  * Send audio to the local audiofilterd daemon and write the processed result
  * to disk.
@@ -38,15 +62,22 @@ function processAudio(
     $socket = @stream_socket_client('unix://' . $socketPath, $errno, $errstr, 5);
     if ($socket === false) {
         throw new RuntimeException(
-            "Failed to connect to daemon: {$errstr} ({$errno})"
+            "Failed to connect to daemon (errno {$errno})"
         );
     }
 
-    fwrite($socket, $request);
-    stream_socket_shutdown($socket, STREAM_SHUT_WR);
+    stream_set_timeout($socket, 5);
+    if (@fwrite($socket, $request) !== strlen($request) || !@stream_socket_shutdown($socket, STREAM_SHUT_WR)) {
+        fclose($socket);
+        throw new RuntimeException('Failed to send request to daemon');
+    }
 
-    $responseJson = stream_get_contents($socket);
+    $responseJson = @stream_get_contents($socket);
+    $timedOut = stream_get_meta_data($socket)['timed_out'];
     fclose($socket);
+    if ($timedOut) {
+        throw new RuntimeException('Timed out waiting for daemon response');
+    }
 
     if ($responseJson === false || $responseJson === '') {
         throw new RuntimeException('Empty response from daemon');
@@ -57,11 +88,13 @@ function processAudio(
         throw new RuntimeException('Invalid JSON response from daemon');
     }
 
-    $error = $response['error'] ?? ['code' => -1, 'message' => 'missing error field'];
-    if (($error['code'] ?? -1) !== 0) {
-        throw new RuntimeException(
-            "Daemon error {$error['code']}: {$error['message']}"
-        );
+    // Only expose a numeric code to logs, never a daemon-supplied message.
+    $code = $response['error']['code'] ?? null;
+    if (!is_int($code)) {
+        throw new RuntimeException('Missing or invalid daemon status');
+    }
+    if ($code !== 0) {
+        throw new RuntimeException("Daemon error {$code}");
     }
 
     $outputBase64 = $response['audio_base64'] ?? null;
@@ -74,16 +107,16 @@ function processAudio(
         throw new RuntimeException('Failed to decode output audio');
     }
 
-    if (@file_put_contents($outputFilenameWithPath, $outputAudio) === false) {
-        throw new RuntimeException(
-            "Failed to write output file: {$outputFilenameWithPath}"
-        );
+    if (!audiofilterdHasWaveData($outputAudio)) {
+        throw new RuntimeException('Invalid output WAV from daemon');
+    }
+    if (@file_put_contents($outputFilenameWithPath, $outputAudio) !== strlen($outputAudio)) {
+        throw new RuntimeException('Failed to write processed audio');
     }
 
     return true;
 }
 
-error_log("[AUDIOFILTERD] Loaded audiofilterd_client.php");
 // Keep the original command-line behaviour for quick testing.
 if (PHP_SAPI === 'cli' && isset($argv[0]) && realpath($argv[0]) === realpath(__FILE__)) {
     if ($argc < 2) {
