@@ -27,6 +27,7 @@ require_once $enginePath . 'lib/logger.php';
 require_once $enginePath . 'lib/utils_game_timestamp.php';
 require_once $enginePath . 'lib/rolemaster_helpers.php';
 require_once $enginePath . 'lib/scriptproxy_papyrus.php';
+require_once $enginePath . 'lib/background_life_requests.php';
 require_once $enginePath . 'lib/core/player.class.php';
 require_once $enginePath . 'lib/core/npc_master.class.php';
 require_once $enginePath . 'lib/core/api_badge.class.php';
@@ -648,7 +649,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         handleRequestAction();
         exit;
     } elseif ($_POST['action'] === 'request_reporting') {
-        handleRequestReporting();
+        echo json_encode(chimBglRequestLetter($enginePath, $_POST['npc_name'] ?? ''));
         exit;
     } elseif ($_POST['action'] === 'update_coords') {
         handleUpdateCoords();
@@ -719,22 +720,6 @@ function handleRequestAction()
 
 
     echo json_encode(['ok' => true, 'message' => "Action request processed for $npcName"]);
-}
-
-function handleRequestReporting()
-{
-    global $enginePath;
-    $npcName = isset($_POST['npc_name']) ? $_POST['npc_name'] : null;
-
-    if (!$npcName) {
-        echo json_encode(['ok' => false, 'message' => 'NPC name required']);
-        return;
-    }
-
-    // Add your handler code here
-    // Add your handler code here
-    `php $enginePath/service/processors/backgroundlife/cmd/main_lw.php "$npcName" forceletter`;
-    echo json_encode(['ok' => true, 'message' => "Reporting request processed for $npcName"]);
 }
 
 function handleUpdateCoords()

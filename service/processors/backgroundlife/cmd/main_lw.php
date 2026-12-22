@@ -29,7 +29,23 @@ chimRuntimeBootstrap($enginePath, [
     'load_narrator' => true,
 ]);
 
+$forceLetter = ($argv[2] ?? '') === 'forceletter';
+
+// Keep the one-shot result separate from model text, warnings and CLI diagnostics.
+function reportLetterResult(string $result): void
+{
+    if (($GLOBALS['argv'][3] ?? '') === '--letter-result') {
+        file_put_contents('php://fd/3', $result);
+    }
+    if ($result !== 'queued') {
+        exit(1);
+    }
+}
+
 if (!chimIsGlobalLlmConnectorEnabled('CORE_CONNECTOR_BGL')) {
+    if ($forceLetter) {
+        reportLetterResult('disabled');
+    }
     echo "Background Life is disabled globally." . PHP_EOL;
     exit(0);
 }
@@ -76,11 +92,6 @@ try {
         $GLOBALS["PLAYER_NAME"] = $playerNameFromDb['value'];
     }
 }
-
-
-
-require_once $enginePath . "lib" . DIRECTORY_SEPARATOR . "lazy_xml.php";
-require_once $enginePath . "debug" . DIRECTORY_SEPARATOR . "background_action_handler.php";
 
 /**
  * Load a background life style prompt from database
@@ -132,6 +143,13 @@ $npcMaster = new NpcMaster();
 $connector = new LLMConnector();
 $currentConnectorData = $connector->getById($GLOBALS["CORE_CONNECTOR_BGL"]);
 $currentNpcData = $npcMaster->getByName($argv[1]);
+if ($forceLetter) {
+    require_once $enginePath . 'lib/background_life_requests.php';
+    $refid = $currentNpcData['refid'] ?? '';
+    if (!preg_match('/^(?:0x)?[0-9a-f]{1,8}$/i', $refid) || hexdec($refid) === 0) {
+        reportLetterResult('unknown_npc');
+    }
+}
 
 $profile = new CoreProfile();
 $currentProfileData = $profile->getById($currentNpcData["profile_id"]);
@@ -161,6 +179,20 @@ $npcMaster = new NpcMaster();
 $currentNpcData = $npcMaster->getByName($argv[1]);
 $dynamicBiography = $npcMaster->appendBackgroundLifeGoals($dynamicBiography, $currentNpcData);
 $extended_data = $npcMaster->getExtendedData($currentNpcData);
+$lettersEnabled = ($extended_data['background_life_letters'] ?? false) === true;
+if ($forceLetter) {
+    if (!chimBglBoolean($extended_data['background_life_enabled'] ?? false)) {
+        reportLetterResult('not_enrolled');
+    }
+    $lettersEnabled = chimBglBoolean($extended_data['background_life_letters'] ?? false);
+    if (!$lettersEnabled) {
+        reportLetterResult('letters_disabled');
+    }
+    if (!chimInteractionAllowed()) {
+        reportLetterResult('interaction_paused');
+    }
+}
+
 $metadata = $npcMaster->getMetadata($currentNpcData);
 
 if (isset($extended_data["middle_term_memory"])) {
@@ -179,8 +211,10 @@ error_log($query);
 $lastIt = $db->fetchOne($query);
 
 if (!$lastIt["gamets"]) {
+    if ($forceLetter) {
+        reportLetterResult('no_history');
+    }
 
-    
     $extdata["background_life_last_updated"] = $last_gamets;
     $npcMaster->updateExtendedKeysByName($GLOBALS["HERIKA_NAME"], $extdata);
 
@@ -199,7 +233,7 @@ if (($last_gamets - $lastItNumber) < ($bglTriggerHours / GAMETS_TO_HOURS)) {
     $npcMaster->updateByArray($currentNpcData);
     error_log("[BGL RUN] $npcNameEsc Last interaction less than {$bglTriggerHours} hours ago");
 
-    if (isset($argv[2]) && $argv[2] == "forceletter")
+    if ($forceLetter)
         error_log("[BGL RUN] $npcNameEsc Bypassing interaction cooldown via forceletter");
     
     else if (isset($argv[3]) && $argv[3] == "forceaction")
@@ -481,15 +515,14 @@ $connectionHandler = $connector->getConnector($currentConnectorData);
 $buffer = $connectionHandler->fast_request($contextData, ["MAX_TOKENS" => 2048], "backgroundlife");
 Logger::debug(__LINE__ . " " . (microtime(true) - $startTime));
 
+if ($forceLetter && trim((string)$buffer) === '') {
+    reportLetterResult('empty');
+}
 print_r($buffer . PHP_EOL);
 
 if (isset($argv[2]) && ($argv[2] == "dryrun"  )) {
     die();
 }
-
-// Check if letters are enabled for this NPC
-$extdata = $npcMaster->getExtendedData($currentNpcData);
-$lettersEnabled = isset($extdata['background_life_letters']) && $extdata['background_life_letters'] === true;
 
 // Step-2: Build prompt with hardcoded structure and style from database
 $fullMode = isset($argv[2]) && $argv[2] == "full";
@@ -598,7 +631,9 @@ $prompt = [['role' => 'system', 'content' => $promptContent]];
 $buffer2 = $connectionHandler->fast_request($prompt, ["MAX_TOKENS" => 2048], "backgroundlife");
 
 print_r($buffer2);
-//$parsed = parse_xml_fragment($buffer2);
+if ($forceLetter && trim((string)$buffer2) === '') {
+    reportLetterResult('empty');
+}
 
 $extdata = $npcMaster->getExtendedData($currentNpcData);
 $extdata["background_life_last_updated"] = $last_gamets;
@@ -610,6 +645,9 @@ $parsed["action"] = manual_get_tag_content($buffer2, "action");
 $parsed["notification"] = manual_get_tag_content($buffer2, "notification");
 $parsed["rumor"] = manual_get_tag_content($buffer2, "rumor");
 
+if ($forceLetter && trim((string)$parsed['notification']) === '') {
+    reportLetterResult('empty');
+}
 print_r($parsed);
 
 if (is_array($parsed)) {
@@ -632,39 +670,68 @@ if (is_array($parsed)) {
         }
     }
 
+    $letterQueued = false;
     if ($parsed["notification"] && $lettersEnabled) {
-        $dateStringSK = convert_gamets2skyrim_long_date(DataLastKnownGameTS());
-        // Unique, because the note image and the books row are both keyed by title.
-        $fullTitle = chimLetterUniqueTitle("A letter from {$GLOBALS["HERIKA_NAME"]} ($dateStringSK)");
+        $inTransaction = false;
+        try {
+            $dateStringSK = convert_gamets2skyrim_long_date(DataLastKnownGameTS());
+            // The note image and the books row are both keyed by title.
+            $fullTitle = chimLetterUniqueTitle("A letter from {$GLOBALS["HERIKA_NAME"]} ($dateStringSK)");
+            if (!createLetter($fullTitle, $parsed["notification"])) {
+                throw new RuntimeException('Could not render the letter');
+            }
 
-        // This is going to create a picture with the letter.
-        createLetter($fullTitle, $parsed["notification"]);
-
-        // Will make plugin to download letter image to data folder, and will be stored using title's hash as name
-        $db->insert(
-            'responselog',
-            [
+            // The readable book, correspondence and both courier commands must become visible together.
+            if (!$db->query('BEGIN')) {
+                throw new RuntimeException('Could not start letter creation');
+            }
+            $inTransaction = true;
+            $bookId = $db->insertReturningId('books', [
+                'ts' => 0,
+                'gamets' => 0,
+                'content' => $parsed['notification'],
+                'sess' => 'generated',
                 'localts' => time(),
-                'sent' => 0,
-                'actor' => "rolemaster",
-                'text' => "",
-                'action' => "rolecommand|generateLetter@$fullTitle",
-                'tag' => '',
-            ]
-        );
-        // Will make plugin to generate formid for letter, and will send vanilla courier
+                'title' => $fullTitle,
+            ], 'rowid');
+            $letterId = chimLetterRecordToPlayer($GLOBALS['HERIKA_NAME'], (string)$currentNpcData['refid'],
+                $fullTitle, $parsed['notification'], $replyToLetterId);
+            if (!$bookId || !$letterId) {
+                throw new RuntimeException('Could not record the letter');
+            }
+            foreach (["rolecommand|generateLetter@$fullTitle", "rolecommand|BackgroundCmd@$refHexString@SendNote/$fullTitle"] as $command) {
+                $commandId = $db->insertReturningId('responselog', [
+                    'localts' => time(),
+                    'sent' => 0,
+                    'actor' => 'rolemaster',
+                    'text' => '',
+                    'action' => $command,
+                    'tag' => '',
+                ], 'rowid');
+                if (!$commandId) {
+                    throw new RuntimeException('Could not queue the letter');
+                }
+            }
+            if (!$db->query('COMMIT')) {
+                throw new RuntimeException('Could not commit the letter');
+            }
+            $letterQueued = true;
+        } catch (Throwable $error) {
+            if ($inTransaction) {
+                $db->query('ROLLBACK');
+            }
+            Logger::warn('[BGL RUN] Letter creation failed: ' . $error->getMessage());
+            if ($forceLetter) {
+                reportLetterResult('failed');
+            }
+        }
+    }
 
-        $db->insert(
-            'responselog',
-            [
-                'localts' => time(),
-                'sent' => 0,
-                'actor' => "rolemaster",
-                'text' => "",
-                'action' => "rolecommand|BackgroundCmd@$refHexString@SendNote/" . $fullTitle,
-                'tag' => '',
-            ]
-        );
+    // A failed automatic letter must not suppress the rest of the NPC's turn.
+    if ($letterQueued) {
+        if ($forceLetter) {
+            reportLetterResult('queued');
+        }
 
         // Log to diary/eventlog when letters are sent
         $db->insert(
@@ -728,7 +795,8 @@ if (is_array($parsed)) {
                 'tag' => ""
             );
 
-            // Store in npcMaster extended_data
+            // Preserve this NPC's letter settings and other extended data.
+            $extendedData = $npcMaster->getExtendedData($currentNpcData);
             $extendedData['pending_delayed_event'] = $delayedEvent;
             $currentNpcData = $npcMaster->setExtendedData($currentNpcData, $extendedData);
             $npcMaster->updateByArray($currentNpcData);
@@ -747,21 +815,6 @@ if (is_array($parsed)) {
                 )
             );
         }
-
-        // Write into books table, books.php entrypoint will pickup and create new book entry when readed by player
-        $GLOBALS["db"]->insert(
-            'books',
-            array(
-                'ts' => 0,
-                'gamets' => 0,
-                'content' => $parsed["notification"],
-                'sess' => 'generated',
-                'localts' => time(),
-                'title' => $fullTitle
-            )
-        );
-
-        chimLetterRecordToPlayer($GLOBALS["HERIKA_NAME"], (string)$currentNpcData["refid"], $fullTitle, $parsed["notification"], $replyToLetterId);
     }
 
     if ($parsed["rumor"]) {

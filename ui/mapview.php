@@ -357,7 +357,7 @@ if (!function_exists('race_icon_web_path')) {
             handleRequestAction();
             exit;
         } elseif ($_POST['action'] === 'request_reporting') {
-            handleRequestReporting();
+            echo json_encode(chimBglRequestLetter($enginePath, $_POST['npc_name'] ?? ''));
             exit;
         } elseif ($_POST['action'] === 'update_coords') {
             handleUpdateCoords();
@@ -445,21 +445,6 @@ if (!function_exists('race_icon_web_path')) {
         
 
         echo json_encode(['ok' => true, 'message' => "Action request processed for $npcName"]);
-    }
-
-    function handleRequestReporting() {
-        global $enginePath;
-        $npcName = isset($_POST['npc_name']) ? $_POST['npc_name'] : null;
-        
-        if (!$npcName) {
-            echo json_encode(['ok' => false, 'message' => 'NPC name required']);
-            return;
-        }
-        
-        // Add your handler code here
-           // Add your handler code here
-        `php $enginePath/service/processors/backgroundlife/cmd/main_lw.php "$npcName" forceletter`;
-        echo json_encode(['ok' => true, 'message' => "Reporting request processed for $npcName"]);
     }
 
     function handleUpdateCoords() {
