@@ -64,6 +64,15 @@ try {
         throw new RuntimeException('NPC has not been discovered by CHIM');
     }
 
+    if ($requestType === 'letter') {
+        $letter = chimBglRequestLetter(BASE_PATH, $npc['npc_name']);
+        if (!$letter['ok']) {
+            throw new DomainException($letter['message']);
+        }
+        echo json_encode(['success' => true, 'message' => $letter['message']]);
+        exit;
+    }
+
     $status = chimBglNpcStatus($npcMaster, $npc, $refid, $npcName);
     if (!$status['background_life_enabled']) {
         http_response_code(409);
@@ -82,7 +91,6 @@ try {
     }
 
     $messages = [
-        'letter' => 'Letter request processed',
         'action' => 'Background action processed',
         'track' => 'Coordinate update processed',
     ];

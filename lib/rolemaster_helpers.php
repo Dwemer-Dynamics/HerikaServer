@@ -1328,12 +1328,16 @@ function createLetter($title, $content)
     // Output the final image with text overlay
     @mkdir(__DIR__ . "/../data/books");
     $filename = __DIR__ . "/../data/books/" . md5(string: strtolower(string: $name)) . ".png";
-    imagepng($background, $filename);
+    $saved = imagepng($background, $filename);
 
     // Free up memory
     imagedestroy($background);
 
+    if (!$saved || !is_file($filename) || filesize($filename) === 0) {
+        return false;
+    }
     echo "Image saved as $filename" . PHP_EOL;
+    return true;
 }
 
 function make_replacements($text)

@@ -506,6 +506,36 @@ function chimBglPhpCliBinary(): string
     return $binaryName;
 }
 
+// Map views and the API share the same public messages. Never expose worker diagnostics.
+function chimBglRequestLetter(string $enginePath, $npcName): array
+{
+    if (!is_string($npcName) || trim($npcName) === '') {
+        return ['ok' => false, 'message' => 'NPC name required'];
+    }
+
+    try {
+        $result = chimBglRunRequest($enginePath, ['npc_name' => $npcName], 'letter');
+        $outcome = $result['letter_result'];
+        if ($result['exit_code'] === 0 && $outcome === 'queued') {
+            return ['ok' => true, 'message' => 'Letter created and queued for the courier.'];
+        }
+    } catch (Throwable $error) {
+        $outcome = '';
+        Logger::error('Could not run the Background Life letter request: ' . $error->getMessage());
+    }
+
+    $message = match ($outcome) {
+        'disabled' => 'Background Life is disabled globally.',
+        'unknown_npc' => 'This NPC needs a valid game reference to send a letter.',
+        'not_enrolled' => 'Enable Background Life for this NPC first.',
+        'letters_disabled' => 'Enable Send Letters for this NPC first.',
+        'no_history' => 'Talk to this NPC before requesting a letter.',
+        'empty' => 'The NPC did not write a letter. Try again later.',
+        default => 'Could not confirm letter creation. Check recorded NPC letters before retrying.',
+    };
+    return ['ok' => false, 'message' => $message];
+}
+
 // Invoke the same one-shot action and letter runners used by the existing map UI.
 function chimBglRunRequest(string $enginePath, array $npc, string $requestType): array
 {
@@ -525,7 +555,7 @@ function chimBglRunRequest(string $enginePath, array $npc, string $requestType):
 
     if ($requestType === 'letter') {
         $script = 'service/processors/backgroundlife/cmd/main_lw.php';
-        $arguments = [$npcName, 'forceletter'];
+        $arguments = [$npcName, 'forceletter', '--letter-result'];
     } elseif (chimBglBoolean($extendedData['background_life_commands'] ?? false)) {
         $script = 'service/processors/backgroundlife/cmd/main.php';
         $arguments = [$npcName, 'full', 'forceaction'];
@@ -541,13 +571,17 @@ function chimBglRunRequest(string $enginePath, array $npc, string $requestType):
 
     $command = array_merge([chimBglPhpCliBinary(), $scriptPath], $arguments);
     $pipes = [];
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['redirect', 1],
+    ];
+    if ($requestType === 'letter') {
+        $descriptors[3] = ['pipe', 'w'];
+    }
     $process = proc_open(
         $command,
-        [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['redirect', 1],
-        ],
+        $descriptors,
         $pipes,
         rtrim($enginePath, '/\\'),
         null,
@@ -560,6 +594,11 @@ function chimBglRunRequest(string $enginePath, array $npc, string $requestType):
     fclose($pipes[0]);
     $stdout = stream_get_contents($pipes[1]) ?: '';
     fclose($pipes[1]);
+    if ($requestType === 'letter') {
+        $outcome = stream_get_contents($pipes[3], 32);
+        fclose($pipes[3]);
+        return ['exit_code' => proc_close($process), 'letter_result' => $outcome];
+    }
     $exitCode = proc_close($process);
     $output = trim($stdout);
 
