@@ -529,7 +529,9 @@ function chimBglRequestLetter(string $enginePath, $npcName): array
         'unknown_npc' => 'This NPC needs a valid game reference to send a letter.',
         'not_enrolled' => 'Enable Background Life for this NPC first.',
         'letters_disabled' => 'Enable Send Letters for this NPC first.',
+        'interaction_paused' => 'Resume CHIM interactions before requesting a letter.',
         'no_history' => 'Talk to this NPC before requesting a letter.',
+        'queued' => 'The letter was queued, but the NPC update stopped early. Do not request it again.',
         'empty' => 'The NPC did not write a letter. Try again later.',
         default => 'Could not confirm letter creation. Check recorded NPC letters before retrying.',
     };

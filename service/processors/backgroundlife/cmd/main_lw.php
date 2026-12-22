@@ -188,6 +188,9 @@ if ($forceLetter) {
     if (!$lettersEnabled) {
         reportLetterResult('letters_disabled');
     }
+    if (!chimInteractionAllowed()) {
+        reportLetterResult('interaction_paused');
+    }
 }
 
 $metadata = $npcMaster->getMetadata($currentNpcData);
@@ -667,20 +670,22 @@ if (is_array($parsed)) {
         }
     }
 
+    $letterQueued = false;
     if ($parsed["notification"] && $lettersEnabled) {
-        $dateStringSK = convert_gamets2skyrim_long_date(DataLastKnownGameTS());
-        // Unique, because the note image and the books row are both keyed by title.
-        $fullTitle = chimLetterUniqueTitle("A letter from {$GLOBALS["HERIKA_NAME"]} ($dateStringSK)");
-
-        if (!createLetter($fullTitle, $parsed["notification"])) {
-            throw new RuntimeException('Could not render the letter');
-        }
-
-        // The readable book, correspondence and both courier commands must become visible together.
-        if (!$db->query('BEGIN')) {
-            throw new RuntimeException('Could not start letter creation');
-        }
+        $inTransaction = false;
         try {
+            $dateStringSK = convert_gamets2skyrim_long_date(DataLastKnownGameTS());
+            // The note image and the books row are both keyed by title.
+            $fullTitle = chimLetterUniqueTitle("A letter from {$GLOBALS["HERIKA_NAME"]} ($dateStringSK)");
+            if (!createLetter($fullTitle, $parsed["notification"])) {
+                throw new RuntimeException('Could not render the letter');
+            }
+
+            // The readable book, correspondence and both courier commands must become visible together.
+            if (!$db->query('BEGIN')) {
+                throw new RuntimeException('Could not start letter creation');
+            }
+            $inTransaction = true;
             $bookId = $db->insertReturningId('books', [
                 'ts' => 0,
                 'gamets' => 0,
@@ -710,10 +715,20 @@ if (is_array($parsed)) {
             if (!$db->query('COMMIT')) {
                 throw new RuntimeException('Could not commit the letter');
             }
+            $letterQueued = true;
         } catch (Throwable $error) {
-            $db->query('ROLLBACK');
-            throw $error;
+            if ($inTransaction) {
+                $db->query('ROLLBACK');
+            }
+            Logger::warn('[BGL RUN] Letter creation failed: ' . $error->getMessage());
+            if ($forceLetter) {
+                reportLetterResult('failed');
+            }
         }
+    }
+
+    // A failed automatic letter must not suppress the rest of the NPC's turn.
+    if ($letterQueued) {
         if ($forceLetter) {
             reportLetterResult('queued');
         }
