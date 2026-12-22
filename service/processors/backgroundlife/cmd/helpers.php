@@ -375,6 +375,19 @@ Rules:
     return "";
 }
 
+// A failed request is distinct from a turn that intentionally skips inner thoughts.
+function chimBglRequestTurnText($handler, array $prompt, int $maxTokens): ?string
+{
+    try {
+        $text = $handler->fast_request($prompt, ['MAX_TOKENS' => $maxTokens], 'backgroundlife');
+    } catch (Throwable) {
+        $text = null;
+    }
+    updateLastLLMCall($GLOBALS['HERIKA_NAME']);
+
+    return is_string($text) && trim($text) !== '' ? $text : null;
+}
+
 function requestForInnerThought(
     $npcName,
     $currentNpcData,
@@ -396,7 +409,7 @@ function requestForInnerThought(
     &$recordDiaryEntry,
     $last_gamets,
     $startGamets,
-): string {
+): ?string {
 
     $systemPrompts = [
         'en' => [['role' => 'system', 'content' => 'You are a writing assistant. Examine this text containing events that occurred in the fictional universe of Skyrim (The Elder Scrolls).']],
@@ -468,8 +481,7 @@ PROMPT_EN,
 
         if ($bypassInnerThoughts == false) {
             $connectionHandler = $connector->getConnector($currentConnectorData);
-            $innerThoughtBuffer = $connectionHandler->fast_request($step1Prompt, ['MAX_TOKENS' => chimBglMaxTokens($currentConnectorData, 1024)], 'backgroundlife');
-            updateLastLLMCall($GLOBALS['HERIKA_NAME']);
+            $innerThoughtBuffer = chimBglRequestTurnText($connectionHandler, $step1Prompt, chimBglMaxTokens($currentConnectorData, 1024));
             $recordDiaryEntry = true;
         } else {
             $innerThoughtBuffer = $innerThoughtBufferForced ?? "{$GLOBALS['HERIKA_NAME']}'s inner thought: I've reached destination, I must figure out my next action";
@@ -507,7 +519,7 @@ function requestForaction(
     $startGamets,
     $last_gamets,
     string $encounterActions = '',
-): string {
+): ?string {
     $step2Content = "You are responsible for deciding a single action"
         . " based on the character's inner thoughts and the provided context.\n"
         . "Character's name is {$GLOBALS['HERIKA_NAME']}.\n"
@@ -759,9 +771,6 @@ For example:
 
     $step2Prompt = [['role' => 'system', 'content' => $step2Content]];
     $connectionHandler = $connector->getConnector($currentConnectorData);
-    $decisionBuffer = $connectionHandler->fast_request($step2Prompt, ['MAX_TOKENS' => chimBglMaxTokens($currentConnectorData, 2048)], 'backgroundlife');
-    updateLastLLMCall($GLOBALS['HERIKA_NAME']);
-
-    return $decisionBuffer;
+    return chimBglRequestTurnText($connectionHandler, $step2Prompt, chimBglMaxTokens($currentConnectorData, 2048));
 }
 ?>

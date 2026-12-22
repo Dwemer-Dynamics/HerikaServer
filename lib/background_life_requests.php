@@ -1,5 +1,7 @@
 <?php
 
+const CHIM_BGL_TURN_FAILED = 2;
+
 // Normalize Skyrim reference IDs to the eight-digit form used by NPC storage.
 function chimBglNormalizeRefId(string $refid): string
 {
@@ -561,7 +563,8 @@ function chimBglRunRequest(string $enginePath, array $npc, string $requestType):
     $stdout = stream_get_contents($pipes[1]) ?: '';
     fclose($pipes[1]);
     $exitCode = proc_close($process);
-    $output = trim($stdout);
+    // The worker output can include private thoughts generated before action selection failed.
+    $output = $exitCode === CHIM_BGL_TURN_FAILED ? 'Background Life could not complete this turn.' : trim($stdout);
 
     return [
         'exit_code' => $exitCode,
