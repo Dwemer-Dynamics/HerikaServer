@@ -1238,6 +1238,15 @@ if ($wasSocializeIntentAction && !$bypassInnerThoughts) {
 require_once $enginePath . 'lib/core/npc_commitments.php';
 $lastMinuteNotes .= "\n" . chimCommitmentFormatContext($npcName, $last_gamets);
 
+$skipFailedTurn = static function (string $stage) use ($npcMaster, $npcName, $last_gamets, $isDryRun): never {
+    error_log("[BGL RUN] $npcName — no usable $stage response, skipping turn.");
+    if (!$isDryRun) {
+        // Consume the scheduling interval without marking an action as executed.
+        $npcMaster->updateExtendedKeysByName($npcName, ['background_life_last_updated' => $last_gamets]);
+    }
+    exit(CHIM_BGL_TURN_FAILED);
+};
+
 $innerThoughtBuffer = requestForInnerThought(
     $npcName,
     $currentNpcData,
@@ -1260,6 +1269,10 @@ $innerThoughtBuffer = requestForInnerThought(
     $last_gamets,
     $fortyEightHoursAgo,
 );
+
+if ($innerThoughtBuffer === null) {
+    $skipFailedTurn('inner thought');
+}
 
 Logger::debug(__LINE__ . ' ' . (microtime(true) - $startTime));
 echo $innerThoughtBuffer . PHP_EOL;
@@ -1300,6 +1313,11 @@ $decisionBuffer = requestForaction(
         . chimBglLootActionPrompt($currentNpcData, $npcMaster, $db)
 );
 
+$action = manual_get_tag_content($decisionBuffer ?? '', 'action');
+if (trim($action ?? '') === '') {
+    $skipFailedTurn('action selection');
+}
+
 echo $decisionBuffer . PHP_EOL;
 
 // Refresh NPC data to ensure we have the latest information before executing any actions
@@ -1318,7 +1336,7 @@ $npcMaster->updateExtendedKeysByName($npcName, $extdata);
 // ─── Parse LLM Decision Response ─────────────────────────────────────────────
 
 $parsed = [
-    'action' => manual_get_tag_content($decisionBuffer, 'action'),
+    'action' => $action,
     'notification' => '',
     'rumor' => '',
     'reason' => manual_get_tag_content($decisionBuffer, 'reason')
