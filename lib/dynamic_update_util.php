@@ -395,7 +395,7 @@ function generatePlayerDiary($gameRequest, $eventType)
     }
 
     $sqlfilter = " and type<>'prechat' and type<>'itemfound' and type<>'infoaction' and type<>'npcspellcast' ";
-    $contextDataHistoric = DataLastDataExpandedFor($playerName, $lastNDataForContext * -1, $sqlfilter);
+    $contextDataHistoric = DataLastDataExpandedFor($playerName, $lastNDataForContext * -1, $sqlfilter, 0, $gameRequest['diaryThroughRow'] ?? null);
     $historyData = "";
     foreach ($contextDataHistoric as $element) {
         $historyData .= trim((string)($element["content"] ?? '')) . PHP_EOL . PHP_EOL;
@@ -520,7 +520,11 @@ function generatePlayerDiary($gameRequest, $eventType)
         }
     }
 
-    if (!empty(trim($buffer))) {
+    if (empty(trim($buffer))) {
+        return false;
+    }
+    beginDiaryWrite($gameRequest);
+    try {
         $topic = DataLastKnowDate();
         $location = DataLastKnownLocation();
         $momentum = time();
@@ -549,12 +553,71 @@ function generatePlayerDiary($gameRequest, $eventType)
         @flush();
 
         return true;
+    } finally {
+        endDiaryWrite($gameRequest);
     }
+}
 
-    return false;
+final class AutoDiaryInterrupted extends RuntimeException {}
+
+// Only protect the short write against a concurrent load. Never hold the rollback lock during generation.
+function beginDiaryWrite(array $request): void {
+    global $db;
+    if (!isset($request['diaryThroughRow'])) return;
+    $lock = $db->fetchOne("SELECT pg_try_advisory_lock_shared(hashtext('chim_rollback_history')) AS acquired");
+    if (($lock['acquired'] ?? '') !== 't') throw new AutoDiaryInterrupted();
+    $cutoff = (int)$request['diaryThroughRow'];
+    try {
+        $current = $db->fetchOne("SELECT 1 AS ok WHERE NOT EXISTS
+            (SELECT 1 FROM eventlog WHERE rowid > {$cutoff} AND type IN ('init','playerdied'))
+            AND ({$cutoff} = 0 OR EXISTS (SELECT 1 FROM eventlog WHERE rowid = {$cutoff}))");
+        if (empty($current['ok'])) throw new AutoDiaryInterrupted();
+    } catch (Throwable $error) {
+        endDiaryWrite($request);
+        throw $error;
+    }
+}
+
+function endDiaryWrite(array $request): void {
+    if (isset($request['diaryThroughRow'])) {
+        $GLOBALS['db']->fetchOne("SELECT pg_advisory_unlock_shared(hashtext('chim_rollback_history'))");
+    }
+}
+
+// A missing field is a legacy client. A supplied but invalid roster must never select everyone.
+function autoDiaryActiveAgents(array $request): ?array {
+    if (!array_key_exists(4, $request)) return null;
+    $field = $request[4];
+    if (!is_string($field) || strlen($field) > 4200) return [];
+    $snapshot = json_decode(base64_decode($field, true) ?: '', true, 4);
+    $names = $snapshot['active_agents'] ?? null;
+    if (($snapshot['source'] ?? '') !== 'auto_diary_v1' || !is_array($names) || !array_is_list($names)) return [];
+
+    $active = [];
+    foreach ($names as $name) {
+        if (!is_string($name) || strlen($name) > 256 || preg_match('/[\x00-\x1f|]/', $name)) continue;
+        $active[mb_strtolower(trim($name), 'UTF-8')] = true;
+    }
+    return $active;
 }
 
 function processAutoDiary($gameRequest, $eventType) {
+    global $db;
+    // Sleep and wait run outside MAIN. Coalesce overlapping requests without delaying wake-up.
+    $batch = $db->fetchOne("SELECT pg_try_advisory_lock(hashtext('chim_auto_diary')) AS acquired,
+        COALESCE(MAX(rowid), 0) AS cutoff FROM eventlog");
+    if (($batch['acquired'] ?? '') !== 't') return;
+    try {
+        $gameRequest['diaryThroughRow'] = (int)$batch['cutoff'];
+        runAutoDiaryBatch($gameRequest, $eventType);
+    } catch (AutoDiaryInterrupted $e) {
+        Logger::info("AUTO_DIARY: Stopped batch after a load or history change");
+    } finally {
+        $db->fetchOne("SELECT pg_advisory_unlock(hashtext('chim_auto_diary'))");
+    }
+}
+
+function runAutoDiaryBatch($gameRequest, $eventType) {
     global $db;
     
     Logger::info("AUTO_DIARY: Function called for event type: $eventType");
@@ -576,8 +639,14 @@ function processAutoDiary($gameRequest, $eventType) {
         // Parse nearby NPCs (pipe-delimited string like "|Lydia|Serana|")
         $nearbyNpcsStr = trim($nearbyNpcsStr, '|');
         if (!empty($nearbyNpcsStr)) {
-            $nearbyNpcs = explode('|', $nearbyNpcsStr);
-            $nearbyNpcs = array_filter(array_map('trim', $nearbyNpcs));
+            $active = autoDiaryActiveAgents($gameRequest);
+            foreach (explode('|', $nearbyNpcsStr) as $name) {
+                $name = trim($name);
+                if ($name === '' || isPlayerDialogueListenerName($name) || strcasecmp($name, 'The Narrator') === 0) continue;
+                $key = mb_strtolower($name, 'UTF-8');
+                if ($active !== null && !isset($active[$key])) continue;
+                $nearbyNpcs[$key] = $name;
+            }
         }
     }
     
@@ -592,6 +661,10 @@ function processAutoDiary($gameRequest, $eventType) {
         Logger::info("AUTO_DIARY: No nearby NPCs, narrator, or player diary entries to process");
         return;
     }
+
+    // Prime the request-local date and location before a slow connector lets the world advance.
+    DataLastKnowDate();
+    DataLastKnownLocation();
     
     $processedCount = 0;
     $generatedCount = 0;
@@ -643,6 +716,8 @@ function processAutoDiary($gameRequest, $eventType) {
                     Logger::warn("AUTO_DIARY: Failed to generate player diary for {$playerName}");
                 }
             }
+        } catch (AutoDiaryInterrupted $e) {
+            throw $e;
         } catch (Throwable $e) {
             Logger::error("AUTO_DIARY: Error processing player diary: " . $e->getMessage());
         }
@@ -999,7 +1074,7 @@ function generateFollowerDiary($followerName, $gameRequest, $eventType) {
     }
 
     $sqlfilter=" and type<>'prechat' and type<>'itemfound' and type<>'infoaction' and type<>'npcspellcast' ";
-    $contextDataHistoric = DataLastDataExpandedFor("{$GLOBALS["HERIKA_NAME"]}", $lastNDataForContext * -1,$sqlfilter);
+    $contextDataHistoric = DataLastDataExpandedFor("{$GLOBALS["HERIKA_NAME"]}", $lastNDataForContext * -1, $sqlfilter, 0, $gameRequest['diaryThroughRow'] ?? null);
     $contextDataHistoric = filterHistoricContextForNarratorVisibility(
         $contextDataHistoric,
         $GLOBALS["HERIKA_NAME"] ?? ""
@@ -1090,7 +1165,11 @@ function generateFollowerDiary($followerName, $gameRequest, $eventType) {
         unset($GLOBALS["gameRequest"]);
     }
         
-    if (!empty(trim($buffer))) {
+    if (empty(trim($buffer))) {
+        return false;
+    }
+    beginDiaryWrite($gameRequest);
+    try {
         // Save diary entry to database
         $topic = DataLastKnowDate();
         $location = DataLastKnownLocation();
@@ -1125,10 +1204,9 @@ function generateFollowerDiary($followerName, $gameRequest, $eventType) {
         @flush();
         
         return true;
+    } finally {
+        endDiaryWrite($gameRequest);
     }
-    
-    
-    return false;
 }
 
 function getDynamicProfileHistoryData($npcName) {
