@@ -2605,7 +2605,7 @@ function herikaShouldExcludeEventFromPromptContext(array $row): bool
     return false;
 }
 
-function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $thoughtNpcId = 0) {
+function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $thoughtNpcId = 0, ?int $throughRow = null) {
 
     global $db;
 
@@ -2639,6 +2639,9 @@ function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $t
     //$playerEscaped=$db->escape($GLOBALS["PLAYER_NAME"]);
 
     $visibleChatStateSql = chimBuildChatDeliveryStateSql('delivery_state');
+    // Bound every branch of the history query, including held items, to the sleep/wait event.
+    $eventSource = $throughRow === null ? 'eventlog'
+        : "(SELECT * FROM eventlog WHERE rowid <= {$throughRow} AND gamets <= {$currentGameTs})";
 
     $query="select  
     case 
@@ -2668,7 +2671,7 @@ function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $t
       when type like 'ext_%' then 'PLUGIN'
       else '' 
     end as subtype,a.data as data, a.private_thought, a.delivery_state, a.rowid, gamets,localts,type,location
-    FROM  eventlog a WHERE
+    FROM {$eventSource} a WHERE
     type<>'combatend' AND type<>'prechat'
     and type<>'bored' and type<>'init' and type<>'infoloc' and type<>'info' and type<>'funcret' and type<>'book'
     and type<>'addnpc' and type<>'infonpc' and type<>'infoitems'
@@ -3353,12 +3356,12 @@ function replaceRoles($lastDialogFull,$actor,$lastNelements) {
 
 }
 
-function DataLastDataExpandedFor($actor, $lastNelements = -10,$sqlfilter="", int $thoughtNpcId = 0)
+function DataLastDataExpandedFor($actor, $lastNelements = -10,$sqlfilter="", int $thoughtNpcId = 0, ?int $throughRow = null)
 {
 
     $localStartTime=microtime(true);
 
-    $ctx1=buildHistoricContext($actor, $lastNelements ,$sqlfilter, $thoughtNpcId);
+    $ctx1=buildHistoricContext($actor, $lastNelements ,$sqlfilter, $thoughtNpcId, $throughRow);
     error_log("[buildHistoricContext] Elapsed time: " . (microtime(true) - $localStartTime) . " seconds");
 
 
