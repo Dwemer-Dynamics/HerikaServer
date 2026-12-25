@@ -2,7 +2,7 @@
 
 ## Identify the component
 
-[HerikaServer](https://github.com/Dwemer-Dynamics/HerikaServer) is CHIM's PHP/PostgreSQL backend. The [CHIM client](https://github.com/Dwemer-Dynamics/CHIM) owns Skyrim/SKSE, Papyrus, microphone capture, game actions and playback. LLM means language model; STT and TTS mean speech-to-text and text-to-speech.
+[HerikaServer](https://github.com/Dwemer-Dynamics/HerikaServer) is CHIM's PHP/PostgreSQL backend. The [CHIM client](https://github.com/Dwemer-Dynamics/CHIM-Legacy) owns Skyrim/SKSE, Papyrus, microphone capture, game actions and playback. LLM means language model; STT and TTS mean speech-to-text and text-to-speech.
 
 Before editing, read [AGENTS.md](../AGENTS.md), record `git status --short --branch` and `git rev-parse HEAD` if Git is present, and locate the actual server document root. A downloaded source archive may have no `.git`. Check `.version.txt`, `.version_number.txt`, the client version and installed extensions; current online development may differ from the user's release. Do not assume the checkout under inspection is the deployed server.
 
@@ -159,7 +159,7 @@ The client interprets operation-specific receipts, not LLM claims of execution. 
 
 Plugins can add actions to Interact's existing intent, plan, receipt and narration flow without editing the built-in effect handlers. [lib/interact_extensions.php](../lib/interact_extensions.php) implements both kinds:
 
-- **Game plugin actions** come from a Skyrim mod's Papyrus handler. The handler registers through CHIM's `CHIMInteractExtensions` script, which sends a descriptor with `resolve`. The CHIM [agent guide](https://github.com/Dwemer-Dynamics/CHIM/blob/unstable/AIAgent/docs/CHIM/agent-guide.md#plugin-actions) documents registration, the event and completion.
+- **Game plugin actions** come from a Skyrim mod's Papyrus handler. The handler registers through CHIM's `CHIMInteractExtensions` script, which sends a descriptor with `resolve`. The CHIM [agent guide](https://github.com/Dwemer-Dynamics/CHIM-Legacy/blob/unstable/AIAgent/docs/CHIM/agent-guide.md#plugin-actions) documents registration, the event and completion.
 - **Server plugin actions** are trusted compositions of built-in effects, declared in an installed package. They expand into ordinary steps before the plan is stored or returned. Older clients can run them without a game script.
 
 Both kinds use descriptor version 1:

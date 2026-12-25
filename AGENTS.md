@@ -2,7 +2,7 @@
 
 ## Start here
 
-- This repository is the PHP/PostgreSQL backend for [CHIM](https://github.com/Dwemer-Dynamics/CHIM), the Skyrim client. Read [the agent guide](docs/agent-guide.md), [development checks](docs/building.md), and [custom plugin development](docs/custom-plugins.md) as relevant.
+- This repository is the PHP/PostgreSQL backend for [CHIM (Legacy)](https://github.com/Dwemer-Dynamics/CHIM-Legacy), the Skyrim client. Read [the agent guide](docs/agent-guide.md), [development checks](docs/building.md), and [custom plugin development](docs/custom-plugins.md) as relevant.
 - Identify whether this is a source checkout or running server; record the branch/commit, installed versions and active runtime path before changes. Target source PRs at `unstable` unless directed otherwise.
 - Preserve credentials, `conf/`, databases, profiles, memories, media and installed extensions. Do not use the running server as a disposable test environment.
 - Work on third-party plugin source in its own maintained repository, not an installed `ext/` copy. Most extension paths are ignored by Git; do not force-add them here.
