@@ -28,7 +28,7 @@ See [Plugin runtime reference](plugin-runtime.md) for hook examples and timing, 
 - [CHIM-MCP](https://github.com/Dwemer-Dynamics/CHIM-MCP): external-tool integration; inspect its own instructions and authentication boundary.
 - [Per-NPC plugin data](plugin-npc-data.md): `NpcMaster::getPluginData`, `setPluginData` and `deletePluginData` for existing NPC IDs and owned namespaces.
 
-Check each example's current README and compatible version. Historical comments under bundled `ext/` examples can reference old Papyrus names; they are not the current game API. The [CHIM custom-plugin guide](https://github.com/Dwemer-Dynamics/CHIM/blob/unstable/AIAgent/docs/CHIM/custom-plugins.md) explains where to verify game-side commands.
+Check each example's current README and compatible version. Historical comments under bundled `ext/` examples can reference old Papyrus names; they are not the current game API. The [CHIM custom-plugin guide](https://github.com/Dwemer-Dynamics/CHIM-Legacy/blob/unstable/AIAgent/docs/CHIM/custom-plugins.md) explains where to verify game-side commands.
 
 For new plugin-owned tables, use prefixed names in the `plugins` schema and inspect the current installer/migration code. Do not put arbitrary tables into core playthrough capture. Use the NPC plugin-data API for appropriate per-NPC state, and explicitly decide which other plugin data is global or playthrough-specific.
 

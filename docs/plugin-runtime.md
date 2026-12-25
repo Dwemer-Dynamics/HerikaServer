@@ -187,7 +187,7 @@ MO2 walkthrough:
 3. Enable one intended package per plugin, launch Skyrim through MO2, and connect to the intended CHIM server. Startup sync installs the package when the package ledger requires it.
 4. Check `[SERVER_PLUGIN_SYNC]` in the client log and the installed server version. For an update, replace the old package with the new one and verify again after launch.
 
-The client [ServerPluginSync.cpp](https://github.com/Dwemer-Dynamics/CHIM/blob/unstable/Plugin/ServerPluginSync.cpp) selects the newest **file modification time** when multiple packages are present for a plugin, not the highest semantic version. Avoid leaving multiple versions enabled.
+The client [ServerPluginSync.cpp](https://github.com/Dwemer-Dynamics/CHIM-Legacy/blob/unstable/Plugin/ServerPluginSync.cpp) selects the newest **file modification time** when multiple packages are present for a plugin, not the highest semantic version. Avoid leaving multiple versions enabled.
 
 Catalog updates do not update the game-carried package ledger. Consequently, an old MO2 package may be skipped when its ledger version still matches, or uploaded when it differs/is missing. There is no reliable “newest version wins” rule across both routes. Removing the MO2 package stops future discovery; it is not a server-plugin uninstall. Do not edit the ledger to force a repair: choose the intended route, reinstall/update through it, and verify the installed files/version.
 

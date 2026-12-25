@@ -9,10 +9,10 @@
 
 ## Looking for CHIM?
 
-**Go to the [CHIM repository](https://github.com/Dwemer-Dynamics/CHIM).** It has the mod download and the full setup steps.
+**Go to the [CHIM repository](https://github.com/Dwemer-Dynamics/CHIM-Legacy).** It has the mod download and the full setup steps.
 
 <p align="center">
-  <a href="https://github.com/Dwemer-Dynamics/CHIM"><img src="https://img.shields.io/badge/Get%20CHIM-Skyrim%20mod-d98f40?style=for-the-badge" alt="Get CHIM"></a>
+  <a href="https://github.com/Dwemer-Dynamics/CHIM-Legacy"><img src="https://img.shields.io/badge/Get%20CHIM-Skyrim%20mod-d98f40?style=for-the-badge" alt="Get CHIM"></a>
 </p>
 
 You don't need to download this repository. DwemerDistro installs, updates and runs HerikaServer for you.
@@ -25,7 +25,7 @@ You don't need to download this repository. DwemerDistro installs, updates and r
 <details>
 <summary><b>For developers</b></summary>
 
-Start with [AGENTS.md](AGENTS.md), then [the agent guide](docs/agent-guide.md), [development checks](docs/building.md), or [custom plugins](docs/custom-plugins.md). The client is [CHIM](https://github.com/Dwemer-Dynamics/CHIM); this repository owns the server. Keep these guides with installed server files.
+Start with [AGENTS.md](AGENTS.md), then [the agent guide](docs/agent-guide.md), [development checks](docs/building.md), or [custom plugins](docs/custom-plugins.md). The client is [CHIM (Legacy)](https://github.com/Dwemer-Dynamics/CHIM-Legacy); this repository owns the server. Keep these guides with installed server files.
 
 Server for the Skyrim mod "CHIM". This component serves as a bridge between the SKSE plugin and various AI providers of text-to-speech, speech-to-text, and AI-based chat generators such as ChatGPT, MeloTTS, koboldcpp, Openrouter, XTTS, etc.
 
